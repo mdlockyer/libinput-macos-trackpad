@@ -1,0 +1,77 @@
+diff --git i/src/evdev-mt-touchpad-thumb.c w/src/evdev-mt-touchpad-thumb.c
+index 876fe80..0b967f1 100644
+--- i/src/evdev-mt-touchpad-thumb.c
++++ w/src/evdev-mt-touchpad-thumb.c
+@@ -107,6 +107,21 @@ tp_thumb_detect_pressure_size(const struct tp_dispatch *tp, const struct tp_touc
+ 	return is_thumb;
+ }
+ 
++static bool
++tp_thumb_is_horizontal_thumb(const struct tp_dispatch *tp, const struct tp_touch *t)
++{
++	/* On wide Apple touchpads with touch-size reporting, a horizontal
++	 * resting/clicking thumb in the bottom 15% has major > minor (wide
++	 * ellipse), whereas pointing fingers have major < minor.
++	 */
++	if (!tp->palm.use_size)
++		return false;
++
++	return t->point.y >= tp->thumb.upper_thumb_line &&
++	       t->major > t->minor &&
++	       t->major >= 350;
++}
++
+ static bool
+ tp_thumb_needs_jail(const struct tp_dispatch *tp, const struct tp_touch *t)
+ {
+@@ -114,6 +129,9 @@ tp_thumb_needs_jail(const struct tp_dispatch *tp, const struct tp_touch *t)
+ 	    tp->scroll.method == LIBINPUT_CONFIG_SCROLL_EDGE)
+ 		return false;
+ 
++	if (tp_thumb_is_horizontal_thumb(tp, t))
++		return true;
++
+ 	if (!tp_thumb_in_exclusion_area(tp, t) &&
+ 	    (tp->thumb.use_size || tp->thumb.use_pressure) &&
+ 	    !tp_thumb_detect_pressure_size(tp, t))
+@@ -222,11 +240,19 @@ tp_thumb_update_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 		return;
+ 	}
+ 
+-	/* If this touch is not the only one, thumb updates happen by context
+-	 * instead of here
++	/* If this touch is not the only one, still promote a horizontal thumb in
++	 * the bottom 15% straight to SUPPRESSED so pre-click rolling cannot
++	 * drive pointer motion or trigger stray pinch gestures.
+ 	 */
+-	if (tp->nfingers_down > 1)
++	if (tp->nfingers_down > 1) {
++		if (tp_thumb_is_horizontal_thumb(tp, t) &&
++		    (tp->thumb.state == THUMB_STATE_FINGER ||
++		     tp->thumb.state == THUMB_STATE_JAILED ||
++		     tp->thumb.state == THUMB_STATE_PINCH)) {
++			tp_thumb_suppress(tp, t);
++		}
+ 		return;
++	}
+ 
+ 	/* If we arrived here by other fingers lifting off, revive current touch
+ 	 * if appropriate
+@@ -301,6 +327,17 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+ 	distance.y = abs(first->point.y - second->point.y);
+ 	mm = evdev_device_unit_delta_to_mm(tp->device, &distance);
+ 
++	/* Keep a resting/clicking thumb in the bottom 15% suppressed when
++	 * another finger is clearly above it (index pointing + thumb clicking).
++	 */
++	if (first->point.y >= tp->thumb.upper_thumb_line &&
++	    mm.y > 15.0 &&
++	    (tp_thumb_is_horizontal_thumb(tp, first) ||
++	     first->point.y >= tp->thumb.lower_thumb_line)) {
++		tp_thumb_suppress(tp, first);
++		return;
++	}
++
+ 	/* Speed-based thumb detection: if an existing finger is moving, and
+ 	 * a new touch arrives, mark it as a thumb if it doesn't qualify as a
+ 	 * 2-finger scroll. Also account for a thumb dropping onto the touchpad

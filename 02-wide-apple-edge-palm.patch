@@ -1,0 +1,76 @@
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index 81b803d..330db6c 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -944,21 +944,27 @@ tp_palm_detect_multifinger(struct tp_dispatch *tp, struct tp_touch *t, usec_t ti
+ 	if (tp->nfingers_down < 2)
+ 		return false;
+ 
+-	/* If we have at least one other active non-palm touch make this
+-	 * touch non-palm too. This avoids palm detection during two-finger
+-	 * scrolling.
+-	 *
+-	 * Note: if both touches start in the palm zone within the same
+-	 * frame the second touch will still be PALM_NONE and thus detected
+-	 * here as non-palm touch. This is too niche to worry about for now.
++	/* If we have at least one other active non-palm touch nearby, make this
++	 * touch non-palm too so two-finger scrolling near the edge still works.
++	 * On wide trackpads, ignore distant fingers (e.g. an index finger in the
++	 * center while the right palm heel grazes the right edge).
+ 	 */
+ 	tp_for_each_touch(tp, other) {
++		struct device_coords delta;
++		struct phys_coords mm;
++
+ 		if (other == t)
+ 			continue;
+ 
+-		if (tp_touch_active(tp, other) && other->palm.state == PALM_NONE) {
++		if (!tp_touch_active(tp, other) || other->palm.state != PALM_NONE)
++			continue;
++
++		delta.x = abs(t->point.x - other->point.x);
++		delta.y = abs(t->point.y - other->point.y);
++		mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
++
++		if (mm.x <= 40.0 && mm.y <= 35.0)
+ 			return true;
+-		}
+ 	}
+ 
+ 	return false;
+@@ -3496,23 +3502,27 @@ tp_init_palmdetect_edge(struct tp_dispatch *tp, struct evdev_device *device)
+ 	    !tp_is_tpkb_combo_below(device))
+ 		return;
+ 
+-	/* Edge palm detection hurts more than it helps on Apple touchpads. */
+-	if (evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD))
+-		return;
+-
+ 	evdev_device_get_size(device, &width, &height);
+ 
++	/* Older narrow Apple touchpads disabled edge palm detection, but modern
++	 * wide Force Touch MacBook trackpads (>= 110mm) need left/right edge
++	 * palm zones to reject palm heels brushing the side edges.
++	 */
++	if (evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++	    width < 110.0)
++		return;
++
+ 	/* Enable edge palm detection on touchpads >= 70 mm. Anything
+ 	   smaller probably won't need it, until we find out it does */
+ 	if (width < 70.0)
+ 		return;
+ 
+-	/* palm edges are 8% of the width on each side */
+-	mm.x = min(8, width * 0.08);
++	/* palm edges are 8% of the width on each side (up to 10mm on wide pads) */
++	mm.x = min(width >= 110.0 ? 10.0 : 8.0, width * 0.08);
+ 	edges = evdev_device_mm_to_units(device, &mm);
+ 	tp->palm.left_edge = edges.x;
+ 
+-	mm.x = width - min(8, width * 0.08);
++	mm.x = width - min(width >= 110.0 ? 10.0 : 8.0, width * 0.08);
+ 	edges = evdev_device_mm_to_units(device, &mm);
+ 	tp->palm.right_edge = edges.x;
+ 

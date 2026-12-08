@@ -1,0 +1,6 @@
+# makepkg / build artifacts
+libinput/
+libinput-src/
+src/
+pkg/
+*.pkg.tar.*

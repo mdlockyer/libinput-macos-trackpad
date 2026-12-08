@@ -1,0 +1,22 @@
+diff --git i/quirks/50-system-apple.quirks w/quirks/50-system-apple.quirks
+index 98572e5..04a0349 100644
+--- i/quirks/50-system-apple.quirks
++++ w/quirks/50-system-apple.quirks
+@@ -129,7 +129,7 @@ MatchVendor=0x05AC
+ ModelAppleTouchpad=1
+ AttrSizeHint=104x75
+ AttrTouchSizeRange=150:130
+-AttrPalmSizeThreshold=1600
++AttrPalmSizeThreshold=900
+ 
+ [Apple Laptop Touchpad (MTP)]
+ MatchUdevType=touchpad
+@@ -138,7 +138,7 @@ MatchVendor=0x05AC
+ ModelAppleTouchpad=1
+ AttrSizeHint=104x75
+ AttrTouchSizeRange=150:130
+-AttrPalmSizeThreshold=1600
++AttrPalmSizeThreshold=900
+ 
+ [Apple Laptop Keyboard (MTP)]
+ MatchUdevType=keyboard
