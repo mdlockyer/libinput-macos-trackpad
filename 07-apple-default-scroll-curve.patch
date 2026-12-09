@@ -21,7 +21,7 @@ index e96de483..0e8c7286 100644
  
  	return true;
  }
-@@ -3185,6 +3190,85 @@ tp_accel_config_set_profile(struct libinput_device *libinput_device,
+@@ -3185,6 +3190,87 @@ tp_accel_config_set_profile(struct libinput_device *libinput_device,
  	return LIBINPUT_CONFIG_STATUS_SUCCESS;
  }
  
@@ -30,7 +30,8 @@ index e96de483..0e8c7286 100644
 +				   double dpi)
 +{
 +	/* Apple HIDScrollAccelCurves at scroll_speed = 0.3125 (interpolated
-+	 * between 0.125 and 0.5 notches) with 120 Hz -> 67 Hz rate coeff.
++	 * between 0.125 and 0.5 notches) with 120 Hz -> 67 Hz rate coeff,
++	 * scaled by baseline_gain (0.65) for Wayland/GNOME scroll pacing.
 +	 * Step scales with device DPI so the 256-point grid always spans
 +	 * 0..390 mm/s (exact 0.15 u/ms at 98 u/mm on Apple Silicon MTP pads).
 +	 */
@@ -39,6 +40,7 @@ index e96de483..0e8c7286 100644
 +	const double t1 = 6.3;
 +	const double t2 = 12.0;
 +	const double rate_coeff = 0.7714;
++	const double baseline_gain = 0.65;
 +	const double f1_t1 = lin * t1 + (par * t1) * (par * t1);
 +	const double m0 = lin + 2.0 * t1 * par * par;
 +	const double b0 = f1_t1 - m0 * t1;
@@ -64,7 +66,7 @@ index e96de483..0e8c7286 100644
 +		else
 +			y = sqrt(m1 * x + b1);
 +
-+		scroll->points[i] = (y / x) * 96.0 * v_in_s / 1000.0;
++		scroll->points[i] = (y / x) * 96.0 * baseline_gain * v_in_s / 1000.0;
 +	}
 +}
 +

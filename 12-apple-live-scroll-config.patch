@@ -1,0 +1,370 @@
+diff --git i/src/evdev-mt-touchpad-gestures.c w/src/evdev-mt-touchpad-gestures.c
+index 5d3d36c9..39b47107 100644
+--- i/src/evdev-mt-touchpad-gestures.c
++++ w/src/evdev-mt-touchpad-gestures.c
+@@ -168,6 +168,16 @@ tp_get_touches_delta(struct tp_dispatch *tp, bool average)
+ #define SCROLL_MOMENTUM_CHAIN_BOOST 0.75                  /* fraction of decayed carried velocity added */
+ #define SCROLL_MOMENTUM_STOP_FLUSH_US usec_from_millis(110)
+ 
++static double
++tp_scroll_momentum_tau_ms(const struct tp_dispatch *tp)
++{
++	if (tp->scroll.apple_cfg.loaded &&
++	    tp->scroll.apple_cfg.momentum_tau_ms > 0.0)
++		return tp->scroll.apple_cfg.momentum_tau_ms;
++
++	return SCROLL_MOMENTUM_RAW_TAU_MS;
++}
++
+ static double
+ tp_scroll_momentum_diff_ms(usec_t later, usec_t earlier)
+ {
+@@ -277,7 +287,7 @@ tp_scroll_momentum_timeout(usec_t now, void *data)
+ 	 * fast-flick speed sheds quickly while slow speed glides smoothly
+ 	 * along the linear tail without finger-history lag.
+ 	 */
+-	decay = exp(-dt_ms / SCROLL_MOMENTUM_RAW_TAU_MS);
++	decay = exp(-dt_ms / tp_scroll_momentum_tau_ms(tp));
+ 	tp->scroll.momentum.raw_vel.x *= decay;
+ 	tp->scroll.momentum.raw_vel.y *= decay;
+ 
+@@ -415,6 +425,15 @@ tp_scroll_momentum_start(struct tp_dispatch *tp, usec_t time)
+ 	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
+ 		return;
+ 
++	if (tp->scroll.apple_cfg.loaded &&
++	    !tp->scroll.apple_cfg.momentum_enabled) {
++		tp_scroll_momentum_reset(tp);
++		evdev_stop_scroll(tp->device,
++				  time,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
+ 	if (usec_is_zero(tp->scroll.momentum.last_scroll_time) ||
+ 	    tp->scroll.momentum.sample_count == 0) {
+ 		tp_scroll_momentum_reset(tp);
+@@ -468,7 +487,7 @@ tp_scroll_momentum_start(struct tp_dispatch *tp, usec_t time)
+ 			if (carry_ms <= SCROLL_MOMENTUM_CHAIN_WINDOW_MS &&
+ 			    (launch.x * tp->scroll.momentum.carried_vel.x +
+ 			     launch.y * tp->scroll.momentum.carried_vel.y) > 0.0) {
+-				double carry_decay = exp(-carry_ms / SCROLL_MOMENTUM_RAW_TAU_MS);
++				double carry_decay = exp(-carry_ms / tp_scroll_momentum_tau_ms(tp));
+ 				if (!lock_x_zero)
+ 					launch.x += SCROLL_MOMENTUM_CHAIN_BOOST *
+ 						    tp->scroll.momentum.carried_vel.x *
+@@ -501,6 +520,7 @@ static void
+ tp_gesture_init_scroll(struct tp_dispatch *tp)
+ {
+ 	struct phys_coords zero = { 0.0, 0.0 };
++	tp_apple_reload_scroll_config(tp);
+ 	tp_scroll_momentum_reset_gesture(tp);
+ 	tp->scroll.active.h = false;
+ 	tp->scroll.active.v = false;
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index 790cbfd7..4cd95cbc 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -24,9 +24,16 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <ctype.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <math.h>
+ #include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #ifdef HAVE_LIBWACOM
+ #include <libwacom/libwacom.h>
+@@ -43,6 +50,12 @@
+ #define DEFAULT_KEYBOARD_ACTIVITY_TIMEOUT_1 usec_from_millis(200)
+ #define DEFAULT_KEYBOARD_ACTIVITY_TIMEOUT_2 usec_from_millis(500)
+ #define APPLE_DWT_CENTER_TIMEOUT usec_from_millis(100)
++#define APPLE_SCROLL_SPEED_DEFAULT 1.0
++#define APPLE_SCROLL_SPEED_MIN 0.20
++#define APPLE_SCROLL_SPEED_MAX 3.00
++#define APPLE_MOMENTUM_TAU_DEFAULT_MS 375.0
++#define APPLE_MOMENTUM_TAU_MIN_MS 150.0
++#define APPLE_MOMENTUM_TAU_MAX_MS 650.0
+ #define APPLE_DWT_SIDE_MARGIN_MM 18.0
+ #define APPLE_DWT_MAX_FINGERTIP_SIZE 450
+ 
+@@ -119,12 +132,170 @@ tp_filter_motion_unaccelerated(struct tp_dispatch *tp,
+ 	return filter_dispatch_constant(tp->device->pointer.filter, &raw, tp, time);
+ }
+ 
++static void
++tp_apple_reset_scroll_config_defaults(struct tp_dispatch *tp)
++{
++	tp->scroll.apple_cfg.scroll_speed = APPLE_SCROLL_SPEED_DEFAULT;
++	tp->scroll.apple_cfg.momentum_enabled = true;
++	tp->scroll.apple_cfg.momentum_tau_ms = APPLE_MOMENTUM_TAU_DEFAULT_MS;
++}
++
++static bool
++tp_apple_resolve_scroll_config_path(char *buf, size_t len)
++{
++	const char *env;
++	int n;
++
++	if (geteuid() != getuid())
++		return false;
++
++	env = getenv("OMARCHY_TRACKPAD_CONF");
++	if (env && env[0] == '/') {
++		n = snprintf(buf, len, "%s", env);
++		return n > 0 && (size_t)n < len;
++	}
++
++	env = getenv("XDG_CONFIG_HOME");
++	if (env && env[0] == '/') {
++		n = snprintf(buf, len, "%s/omarchy-gnome/trackpad.conf", env);
++		return n > 0 && (size_t)n < len;
++	}
++
++	env = getenv("HOME");
++	if (env && env[0] == '/') {
++		n = snprintf(buf, len, "%s/.config/omarchy-gnome/trackpad.conf", env);
++		return n > 0 && (size_t)n < len;
++	}
++
++	return false;
++}
++
++void
++tp_apple_reload_scroll_config(struct tp_dispatch *tp)
++{
++	char path[PATH_MAX];
++	struct stat st;
++	FILE *fp;
++	char line[256];
++	unsigned int line_count = 0;
++
++	if (!tp->scroll.apple_cfg.loaded) {
++		tp_apple_reset_scroll_config_defaults(tp);
++		tp->scroll.apple_cfg.file_exists = false;
++		tp->scroll.apple_cfg.mtime.tv_sec = 0;
++		tp->scroll.apple_cfg.mtime.tv_nsec = 0;
++		tp->scroll.apple_cfg.loaded = true;
++	}
++
++	if (!evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
++		return;
++
++	if (!tp_apple_resolve_scroll_config_path(path, sizeof(path))) {
++		if (tp->scroll.apple_cfg.file_exists) {
++			tp_apple_reset_scroll_config_defaults(tp);
++			tp->scroll.apple_cfg.file_exists = false;
++		}
++		return;
++	}
++
++	if (stat(path, &st) != 0) {
++		if (tp->scroll.apple_cfg.file_exists) {
++			tp_apple_reset_scroll_config_defaults(tp);
++			tp->scroll.apple_cfg.file_exists = false;
++			tp->scroll.apple_cfg.mtime.tv_sec = 0;
++			tp->scroll.apple_cfg.mtime.tv_nsec = 0;
++		}
++		return;
++	}
++
++	if (!S_ISREG(st.st_mode) || st.st_size > 4096) {
++		tp_apple_reset_scroll_config_defaults(tp);
++		tp->scroll.apple_cfg.file_exists = true;
++		tp->scroll.apple_cfg.mtime = st.st_mtim;
++		return;
++	}
++
++	if (tp->scroll.apple_cfg.file_exists &&
++	    st.st_mtim.tv_sec == tp->scroll.apple_cfg.mtime.tv_sec &&
++	    st.st_mtim.tv_nsec == tp->scroll.apple_cfg.mtime.tv_nsec)
++		return;
++
++	fp = fopen(path, "r");
++	if (!fp)
++		return;
++
++	tp_apple_reset_scroll_config_defaults(tp);
++
++	while (line_count++ < 64 && fgets(line, sizeof(line), fp) != NULL) {
++		char *p = line;
++		char *eq, *key_end, *val, *val_end;
++
++		while (*p && isspace((unsigned char)*p))
++			p++;
++		if (*p == '\0' || *p == '#' || *p == ';')
++			continue;
++
++		eq = strchr(p, '=');
++		if (!eq)
++			continue;
++
++		key_end = eq;
++		while (key_end > p && isspace((unsigned char)key_end[-1]))
++			key_end--;
++		*key_end = '\0';
++
++		val = eq + 1;
++		while (*val && isspace((unsigned char)*val))
++			val++;
++		val_end = val + strlen(val);
++		while (val_end > val && isspace((unsigned char)val_end[-1]))
++			val_end--;
++		*val_end = '\0';
++		if (*val == '\0')
++			continue;
++
++		if (streq(p, "scroll_speed")) {
++			char *endptr = NULL;
++			double v = strtod(val, &endptr);
++			if (endptr != val && *endptr == '\0' && isfinite(v)) {
++				if (v < APPLE_SCROLL_SPEED_MIN)
++					v = APPLE_SCROLL_SPEED_MIN;
++				else if (v > APPLE_SCROLL_SPEED_MAX)
++					v = APPLE_SCROLL_SPEED_MAX;
++				tp->scroll.apple_cfg.scroll_speed = v;
++			}
++		} else if (streq(p, "momentum")) {
++			if (streq(val, "0") || streq(val, "false") ||
++			    streq(val, "off") || streq(val, "no"))
++				tp->scroll.apple_cfg.momentum_enabled = false;
++			else if (streq(val, "1") || streq(val, "true") ||
++				 streq(val, "on") || streq(val, "yes"))
++				tp->scroll.apple_cfg.momentum_enabled = true;
++		} else if (streq(p, "momentum_tau_ms")) {
++			char *endptr = NULL;
++			double v = strtod(val, &endptr);
++			if (endptr != val && *endptr == '\0' && isfinite(v)) {
++				if (v < APPLE_MOMENTUM_TAU_MIN_MS)
++					v = APPLE_MOMENTUM_TAU_MIN_MS;
++				else if (v > APPLE_MOMENTUM_TAU_MAX_MS)
++					v = APPLE_MOMENTUM_TAU_MAX_MS;
++				tp->scroll.apple_cfg.momentum_tau_ms = v;
++			}
++		}
++	}
++
++	fclose(fp);
++	tp->scroll.apple_cfg.file_exists = true;
++	tp->scroll.apple_cfg.mtime = st.st_mtim;
++}
++
+ struct normalized_coords
+ tp_filter_scroll(struct tp_dispatch *tp,
+ 		 const struct device_float_coords *unaccelerated,
+ 		 usec_t time)
+ {
+ 	struct device_float_coords raw;
++	struct normalized_coords delta;
+ 	const struct normalized_coords zero = { 0.0, 0.0 };
+ 
+ 	if (device_float_is_zero(*unaccelerated))
+@@ -133,11 +304,19 @@ tp_filter_scroll(struct tp_dispatch *tp,
+ 	/* Convert to device units with x/y in the same resolution */
+ 	raw = tp_scale_to_xaxis(tp, *unaccelerated);
+ 
+-	return filter_dispatch_scroll(tp->device->pointer.filter,
+-				      &raw,
+-				      tp,
+-				      time,
+-				      FILTER_SCROLL_TYPE_FINGER);
++	delta = filter_dispatch_scroll(tp->device->pointer.filter,
++				       &raw,
++				       tp,
++				       time,
++				       FILTER_SCROLL_TYPE_FINGER);
++
++	if (tp->scroll.apple_cfg.loaded &&
++	    tp->scroll.apple_cfg.scroll_speed != 1.0) {
++		delta.x *= tp->scroll.apple_cfg.scroll_speed;
++		delta.y *= tp->scroll.apple_cfg.scroll_speed;
++	}
++
++	return delta;
+ }
+ 
+ struct normalized_coords
+@@ -164,10 +343,13 @@ tp_filter_scroll_momentum(struct tp_dispatch *tp,
+ 	if (filter_get_type(filter) == LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM) {
+ 		double speed_in = hypot(vel.x, vel.y);
+ 		double factor = custom_accel_profile_scroll(filter, tp, speed_in, time);
++		double scale = tp->scroll.apple_cfg.loaded
++			       ? tp->scroll.apple_cfg.scroll_speed
++			       : 1.0;
+ 
+ 		return (struct normalized_coords){
+-			.x = vel.x * dt_ms * factor,
+-			.y = vel.y * dt_ms * factor,
++			.x = vel.x * dt_ms * factor * scale,
++			.y = vel.y * dt_ms * factor * scale,
+ 		};
+ 	}
+ 
+@@ -3539,12 +3721,14 @@ tp_accel_config_set_accel_config(struct libinput_device *libinput_device,
+ 		if (!filter_set_accel_config(dev->pointer.filter, &effective))
+ 			return LIBINPUT_CONFIG_STATUS_INVALID;
+ 
++		tp_apple_reload_scroll_config(tp_dispatch(dev->dispatch));
+ 		return LIBINPUT_CONFIG_STATUS_SUCCESS;
+ 	}
+ 
+ 	if (!filter_set_accel_config(dev->pointer.filter, accel_config))
+ 		return LIBINPUT_CONFIG_STATUS_INVALID;
+ 
++	tp_apple_reload_scroll_config(tp_dispatch(dev->dispatch));
+ 	return LIBINPUT_CONFIG_STATUS_SUCCESS;
+ }
+ 
+@@ -3653,6 +3837,7 @@ tp_scroll_config_natural_get_default(struct libinput_device *device)
+ static void
+ tp_init_scroll(struct tp_dispatch *tp, struct evdev_device *device)
+ {
++	tp_apple_reload_scroll_config(tp);
+ 	tp_edge_scroll_init(tp, device);
+ 	tp_circular_scroll_init(tp, device);
+ 
+diff --git i/src/evdev-mt-touchpad.h w/src/evdev-mt-touchpad.h
+index 2477b064..bbfbbf29 100644
+--- i/src/evdev-mt-touchpad.h
++++ w/src/evdev-mt-touchpad.h
+@@ -25,6 +25,7 @@
+ #define EVDEV_MT_TOUCHPAD_H
+ 
+ #include <stdbool.h>
++#include <time.h>
+ 
+ #include "evdev.h"
+ #include "timer.h"
+@@ -485,6 +486,15 @@ struct tp_dispatch {
+ 			bool active;
+ 			bool pending_stop;
+ 		} momentum;
++
++		struct {
++			bool loaded;
++			bool file_exists;
++			struct timespec mtime;
++			double scroll_speed;     /* multiplier clamped [0.20, 3.00] */
++			bool momentum_enabled;   /* false disables coasting momentum */
++			double momentum_tau_ms;  /* raw decay tau clamped [150, 650] */
++		} apple_cfg;
+ 	} scroll;
+ 
+ 	enum touchpad_event queued;
+@@ -701,6 +711,9 @@ tp_filter_scroll_momentum(struct tp_dispatch *tp,
+ 			  double dt_ms,
+ 			  usec_t time);
+ 
++void
++tp_apple_reload_scroll_config(struct tp_dispatch *tp);
++
+ bool
+ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t);
+ 

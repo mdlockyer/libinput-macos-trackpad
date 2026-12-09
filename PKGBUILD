@@ -11,10 +11,11 @@
 #   09-apple-two-phase-dwt.patch         - two-phase zone DWT (450-500ms outer palm/thumb edges, 100ms center fingertip recovery)
 #   10-apple-force-click-pinning.patch   - calibrated ABS_MT_PRESSURE pre-click & post-release micro-pinning + click-drag thumb isolation
 #   11-apple-geometry-palm-thumb.patch   - ABS_MT_WIDTH_MAJOR + ABS_MT_ORIENTATION frame-1 palm halo & light resting-thumb classification
+#   12-apple-live-scroll-config.patch    - cached live reload of ~/.config/omarchy-gnome/trackpad.conf (scroll_speed, momentum, momentum_tau_ms) on 2fg scroll start
 
 pkgname=libinput
 pkgver=1.32.0
-pkgrel=2.9
+pkgrel=2.10
 pkgdesc="Input device management and event handling library (Apple Silicon trackpad patches)"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64 aarch64)
@@ -47,8 +48,9 @@ source=(
   09-apple-two-phase-dwt.patch
   10-apple-force-click-pinning.patch
   11-apple-geometry-palm-thumb.patch
+  12-apple-live-scroll-config.patch
 )
-b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libinput
@@ -63,6 +65,7 @@ prepare() {
   patch -Np1 -i ../09-apple-two-phase-dwt.patch
   patch -Np1 -i ../10-apple-force-click-pinning.patch
   patch -Np1 -i ../11-apple-geometry-palm-thumb.patch
+  patch -Np1 -i ../12-apple-live-scroll-config.patch
 }
 
 build() {
