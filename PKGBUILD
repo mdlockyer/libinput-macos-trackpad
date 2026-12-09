@@ -7,10 +7,14 @@
 #   05-macos-scroll-momentum.patch       - two-stage macOS scroll momentum + flick chaining + touch-to-stop
 #   06-custom-accel-low-speed-precision.patch - 256-point custom curves + relative velocity smoothing
 #   07-apple-default-scroll-curve.patch  - automatic macOS scroll curve for Apple pads when compositor sets CUSTOM motion only (GNOME/Mutter)
+#   08-macos-scroll-gesture-responsiveness.patch - 0.5mm 2fg scroll start + frame-1 emit, tighter axis lock, 40ms scroll->point handoff, distance-delta pinch
+#   09-apple-two-phase-dwt.patch         - two-phase zone DWT (450-500ms outer palm/thumb edges, 100ms center fingertip recovery)
+#   10-apple-force-click-pinning.patch   - calibrated ABS_MT_PRESSURE pre-click & post-release micro-pinning + click-drag thumb isolation
+#   11-apple-geometry-palm-thumb.patch   - ABS_MT_WIDTH_MAJOR + ABS_MT_ORIENTATION frame-1 palm halo & light resting-thumb classification
 
 pkgname=libinput
 pkgver=1.32.0
-pkgrel=2.7
+pkgrel=2.9
 pkgdesc="Input device management and event handling library (Apple Silicon trackpad patches)"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64 aarch64)
@@ -39,8 +43,12 @@ source=(
   05-macos-scroll-momentum.patch
   06-custom-accel-low-speed-precision.patch
   07-apple-default-scroll-curve.patch
+  08-macos-scroll-gesture-responsiveness.patch
+  09-apple-two-phase-dwt.patch
+  10-apple-force-click-pinning.patch
+  11-apple-geometry-palm-thumb.patch
 )
-b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libinput
@@ -51,6 +59,10 @@ prepare() {
   patch -Np1 -i ../05-macos-scroll-momentum.patch
   patch -Np1 -i ../06-custom-accel-low-speed-precision.patch
   patch -Np1 -i ../07-apple-default-scroll-curve.patch
+  patch -Np1 -i ../08-macos-scroll-gesture-responsiveness.patch
+  patch -Np1 -i ../09-apple-two-phase-dwt.patch
+  patch -Np1 -i ../10-apple-force-click-pinning.patch
+  patch -Np1 -i ../11-apple-geometry-palm-thumb.patch
 }
 
 build() {

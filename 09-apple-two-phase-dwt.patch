@@ -1,0 +1,120 @@
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index 0e8c7286..48913a0f 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -42,6 +42,9 @@
+ #define DEFAULT_TRACKPOINT_EVENT_TIMEOUT usec_from_millis(40)
+ #define DEFAULT_KEYBOARD_ACTIVITY_TIMEOUT_1 usec_from_millis(200)
+ #define DEFAULT_KEYBOARD_ACTIVITY_TIMEOUT_2 usec_from_millis(500)
++#define APPLE_DWT_CENTER_TIMEOUT usec_from_millis(100)
++#define APPLE_DWT_SIDE_MARGIN_MM 18.0
++#define APPLE_DWT_MAX_FINGERTIP_SIZE 450
+ #define FAKE_FINGER_OVERFLOW bit(7)
+ #define THUMB_IGNORE_SPEED_THRESHOLD 20 /* mm/s */
+ 
+@@ -874,15 +877,96 @@ tp_palm_in_edge(const struct tp_dispatch *tp, const struct tp_touch *t)
+ 	return tp_palm_in_side_edge(tp, t) || tp_palm_in_top_edge(tp, t);
+ }
+ 
++static bool
++tp_dwt_touch_is_center_fingertip(const struct tp_dispatch *tp,
++				 const struct tp_touch *t)
++{
++	double width, height;
++	struct phys_coords mm = { .x = APPLE_DWT_SIDE_MARGIN_MM, .y = 0.0 };
++	struct device_coords left_margin, right_margin;
++
++	if (!evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
++		return false;
++
++	evdev_device_get_size(tp->device, &width, &height);
++	if (width < 2.0 * APPLE_DWT_SIDE_MARGIN_MM + 20.0)
++		return false;
++
++	left_margin = evdev_device_mm_to_units(tp->device, &mm);
++	mm.x = width - APPLE_DWT_SIDE_MARGIN_MM;
++	right_margin = evdev_device_mm_to_units(tp->device, &mm);
++
++	if (t->point.x < left_margin.x || t->point.x > right_margin.x)
++		return false;
++
++	if (tp->thumb.detect_thumbs && t->point.y >= tp->thumb.upper_thumb_line)
++		return false;
++
++	if (tp->palm.use_size &&
++	    (t->major >= APPLE_DWT_MAX_FINGERTIP_SIZE ||
++	     t->minor >= APPLE_DWT_MAX_FINGERTIP_SIZE))
++		return false;
++
++	return true;
++}
++
++static bool
++tp_dwt_is_active_for_center(struct tp_dispatch *tp, usec_t time)
++{
++	if (!tp->dwt.keyboard_active)
++		return false;
++
++	if (!evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
++		return true;
++
++	/* While any non-modifier key is held down, keep the whole pad locked. */
++	if (long_any_bit_set(tp->dwt.key_mask, ARRAY_LENGTH(tp->dwt.key_mask)))
++		return true;
++
++	if (usec_cmp(time, tp->dwt.keyboard_last_press_time) <= 0 ||
++	    usec_cmp(usec_delta(time, tp->dwt.keyboard_last_press_time),
++		     APPLE_DWT_CENTER_TIMEOUT) < 0)
++		return true;
++
++	return false;
++}
++
+ static bool
+ tp_palm_detect_dwt_triggered(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
+ 	if (tp->dwt.dwt_enabled && tp->dwt.keyboard_active && t->state == TOUCH_BEGIN) {
++		if (!tp_dwt_is_active_for_center(tp, time) &&
++		    tp_dwt_touch_is_center_fingertip(tp, t) &&
++		    usec_cmp(t->palm.time, tp->dwt.keyboard_last_press_time) > 0)
++			return false;
++
+ 		t->palm.state = PALM_TYPING;
+ 		t->palm.first = t->point;
+ 		return true;
+ 	}
+ 
++	if (tp->dwt.dwt_enabled && tp->dwt.keyboard_active &&
++	    t->state == TOUCH_UPDATE && t->palm.state == PALM_NONE &&
++	    evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++	    (!tp_dwt_touch_is_center_fingertip(tp, t) ||
++	     usec_cmp(t->palm.time, tp->dwt.keyboard_last_press_time) <= 0)) {
++		t->palm.state = PALM_TYPING;
++		t->palm.first = t->point;
++		return true;
++	}
++
++	if (tp->dwt.dwt_enabled && tp->dwt.keyboard_active &&
++	    t->state == TOUCH_UPDATE && t->palm.state == PALM_TYPING &&
++	    !tp_dwt_is_active_for_center(tp, time) &&
++	    tp_dwt_touch_is_center_fingertip(tp, t) &&
++	    usec_cmp(t->palm.time, tp->dwt.keyboard_last_press_time) > 0) {
++		t->palm.state = PALM_NONE;
++		evdev_log_debug(tp->device,
++				"palm: touch %d released, center post-typing fast recovery\n",
++				t->index);
++		return false;
++	}
++
+ 	if (!tp->dwt.keyboard_active && t->state == TOUCH_UPDATE &&
+ 	    t->palm.state == PALM_TYPING) {
+ 		/* If a touch has started before the first or after the last
+@@ -1854,7 +1938,7 @@ tp_post_events(struct tp_dispatch *tp, usec_t time)
+ 	ignore_motion |= tp_tap_handle_state(tp, time);
+ 	ignore_motion |= tp_post_button_events(tp, time);
+ 
+-	if (tp->palm.trackpoint_active || tp->dwt.keyboard_active) {
++	if (tp->palm.trackpoint_active || tp_dwt_is_active_for_center(tp, time)) {
+ 		tp_edge_scroll_stop_events(tp, time);
+ 		tp_circular_scroll_stop_events(tp, time);
+ 		tp_gesture_cancel(tp, time);

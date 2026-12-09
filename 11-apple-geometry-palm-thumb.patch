@@ -1,0 +1,216 @@
+diff --git i/src/evdev-frame.h w/src/evdev-frame.h
+index 341446cf..754d338b 100644
+--- i/src/evdev-frame.h
++++ w/src/evdev-frame.h
+@@ -132,6 +132,8 @@ enum evdev_usage {
+ 	EVDEV_ABS_MT_TRACKING_ID = _evbit(EV_ABS, ABS_MT_TRACKING_ID),
+ 	EVDEV_ABS_MT_TOUCH_MAJOR = _evbit(EV_ABS, ABS_MT_TOUCH_MAJOR),
+ 	EVDEV_ABS_MT_TOUCH_MINOR = _evbit(EV_ABS, ABS_MT_TOUCH_MINOR),
++	EVDEV_ABS_MT_WIDTH_MAJOR = _evbit(EV_ABS, ABS_MT_WIDTH_MAJOR),
++	EVDEV_ABS_MT_WIDTH_MINOR = _evbit(EV_ABS, ABS_MT_WIDTH_MINOR),
+ 	EVDEV_ABS_MT_ORIENTATION = _evbit(EV_ABS, ABS_MT_ORIENTATION),
+ 	EVDEV_ABS_MT_PRESSURE = _evbit(EV_ABS, ABS_MT_PRESSURE),
+ 	EVDEV_ABS_MT_DISTANCE = _evbit(EV_ABS, ABS_MT_DISTANCE),
+@@ -242,6 +244,8 @@ evdev_usage_name(evdev_usage_t usage)
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TRACKING_ID);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TOUCH_MAJOR);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TOUCH_MINOR);
++	CASE_RETURN_STRING(EVDEV_ABS_MT_WIDTH_MAJOR);
++	CASE_RETURN_STRING(EVDEV_ABS_MT_WIDTH_MINOR);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_ORIENTATION);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_PRESSURE);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_DISTANCE);
+diff --git i/src/evdev-mt-touchpad-thumb.c w/src/evdev-mt-touchpad-thumb.c
+index 4d695acc..6e69f7be 100644
+--- i/src/evdev-mt-touchpad-thumb.c
++++ w/src/evdev-mt-touchpad-thumb.c
+@@ -114,17 +114,27 @@ tp_thumb_is_horizontal_thumb(const struct tp_dispatch *tp, const struct tp_touch
+ 
+ 	/* On wide Apple touchpads with touch-size reporting, a horizontal
+ 	 * resting/clicking thumb in the bottom 15% has major > minor (wide
+-	 * ellipse), whereas pointing fingers have major < minor.
++	 * ellipse), or a wide outer halo (ABS_MT_WIDTH_MAJOR >= 2500, vs
++	 * upright fingertips p95 ~1868) / oblique orientation even on light
++	 * frame-1 contacts with major < 350.
+ 	 */
+ 	if (!tp->palm.use_size ||
+ 	    !evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
+ 		return false;
+ 
++	if (t->point.y < tp->thumb.upper_thumb_line)
++		return false;
++
+ 	min_major = max(1, (int)(tp->palm.size_threshold * 35 / 90));
+ 
+-	return t->point.y >= tp->thumb.upper_thumb_line &&
+-	       t->major > t->minor &&
+-	       t->major >= min_major;
++	if (t->major > t->minor && t->major >= min_major)
++		return true;
++
++	if (t->width_major >= 2500 ||
++	    (t->width_major >= 2200 && abs(t->orientation) >= 8000))
++		return true;
++
++	return false;
+ }
+ 
+ static bool
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index 79863e2a..51ddfbd3 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -58,6 +58,14 @@
+ #define APPLE_FORCE_PRECLICK_TIMEOUT usec_from_millis(120)
+ #define APPLE_FORCE_RELEASE_TIMEOUT usec_from_millis(45)
+ #define APPLE_FORCE_RELEASE_UNPIN_MM 1.2
++
++/* Calibrated from Mac14,7 Apple MTP ABS_MT_WIDTH_MAJOR telemetry:
++ * upright center fingertips p95=1868 (never >=2500);
++ * side-18mm palm grazes & bottom-15% resting thumbs hit 2400-4600 even at tmaj<350.
++ */
++#define APPLE_PALM_HALO_WIDTH_MIN 2500
++#define APPLE_PALM_HALO_SIDE_MM 18.0
++#define APPLE_PALM_HALO_TOP_MM 8.0
+ #define FAKE_FINGER_OVERFLOW bit(7)
+ #define THUMB_IGNORE_SPEED_THRESHOLD 20 /* mm/s */
+ 
+@@ -509,6 +517,9 @@ tp_end_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	t->force.current = 0;
+ 	t->force.prev = 0;
+ 	t->force.prev_time = usec_from_uint64_t(0);
++	t->width_major = 0;
++	t->width_minor = 0;
++	t->orientation = 0;
+ 	t->palm.time = usec_from_uint64_t(0);
+ 	t->speed.exceeded_count = 0;
+ 	tp->queued |= TOUCHPAD_EVENT_MOTION;
+@@ -628,6 +639,21 @@ tp_process_absolute(struct tp_dispatch *tp, const struct evdev_event *e, usec_t
+ 		t->dirty = true;
+ 		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
+ 		break;
++	case EVDEV_ABS_MT_WIDTH_MAJOR:
++		t->width_major = e->value;
++		t->dirty = true;
++		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
++		break;
++	case EVDEV_ABS_MT_WIDTH_MINOR:
++		t->width_minor = e->value;
++		t->dirty = true;
++		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
++		break;
++	case EVDEV_ABS_MT_ORIENTATION:
++		t->orientation = e->value;
++		t->dirty = true;
++		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -1228,11 +1254,48 @@ tp_palm_detect_touch_size_triggered(struct tp_dispatch *tp,
+ 	return false;
+ }
+ 
++static bool
++tp_palm_apple_halo_in_outer_zone(const struct tp_dispatch *tp,
++				 const struct tp_touch *t)
++{
++	double width, height;
++	struct phys_coords mm = { 0.0, 0.0 };
++	struct device_coords left_edge, right_edge, top_edge;
++
++	if (!evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
++		return false;
++
++	if (t->width_major < APPLE_PALM_HALO_WIDTH_MIN)
++		return false;
++
++	/* Bottom 15% is owned by the thumb state machine so clicking thumbs
++	 * stay click-capable and revivable.
++	 */
++	if (tp->thumb.detect_thumbs && t->point.y >= tp->thumb.upper_thumb_line)
++		return false;
++
++	evdev_device_get_size(tp->device, &width, &height);
++	if (width < 2.0 * APPLE_PALM_HALO_SIDE_MM + 20.0)
++		return false;
++
++	mm.x = APPLE_PALM_HALO_SIDE_MM;
++	mm.y = APPLE_PALM_HALO_TOP_MM;
++	left_edge = evdev_device_mm_to_units(tp->device, &mm);
++	top_edge = left_edge;
++
++	mm.x = width - APPLE_PALM_HALO_SIDE_MM;
++	right_edge = evdev_device_mm_to_units(tp->device, &mm);
++
++	return t->point.x < left_edge.x || t->point.x > right_edge.x ||
++	       t->point.y < top_edge.y;
++}
++
+ static inline bool
+ tp_palm_detect_edge(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
+ 	if (t->palm.state == PALM_EDGE) {
+-		if (tp_palm_detect_multifinger(tp, t, time)) {
++		if (!tp_palm_apple_halo_in_outer_zone(tp, t) &&
++		    tp_palm_detect_multifinger(tp, t, time)) {
+ 			t->palm.state = PALM_NONE;
+ 			evdev_log_debug(
+ 				tp->device,
+@@ -1244,7 +1307,8 @@ tp_palm_detect_edge(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 			   provided the direction is within 45 degrees of the
+ 			   horizontal.
+ 			 */
+-		} else if (tp_palm_detect_move_out_of_edge(tp, t, time)) {
++		} else if (!tp_palm_apple_halo_in_outer_zone(tp, t) &&
++			   tp_palm_detect_move_out_of_edge(tp, t, time)) {
+ 			t->palm.state = PALM_NONE;
+ 			evdev_log_debug(
+ 				tp->device,
+@@ -1254,6 +1318,13 @@ tp_palm_detect_edge(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 		return false;
+ 	}
+ 
++	if (tp_palm_apple_halo_in_outer_zone(tp, t)) {
++		t->palm.state = PALM_EDGE;
++		t->palm.time = time;
++		t->palm.first = t->point;
++		return true;
++	}
++
+ 	if (tp_palm_detect_multifinger(tp, t, time)) {
+ 		return false;
+ 	}
+@@ -2350,11 +2421,18 @@ tp_sync_touch(struct tp_dispatch *tp,
+ 	if (!libevdev_fetch_slot_value(evdev, slot, ABS_MT_POSITION_Y, &t->point.y))
+ 		t->point.y = libevdev_get_event_value(evdev, EV_ABS, ABS_Y);
+ 
+-	if (!libevdev_fetch_slot_value(evdev, slot, ABS_MT_PRESSURE, &t->pressure))
++	if (tp->pressure.has_force) {
++		libevdev_fetch_slot_value(evdev, slot, ABS_MT_PRESSURE, &t->force.current);
++		t->pressure = 0;
++	} else if (!libevdev_fetch_slot_value(evdev, slot, ABS_MT_PRESSURE, &t->pressure)) {
+ 		t->pressure = libevdev_get_event_value(evdev, EV_ABS, ABS_PRESSURE);
++	}
+ 
+ 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MAJOR, &t->major);
+ 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MINOR, &t->minor);
++	libevdev_fetch_slot_value(evdev, slot, ABS_MT_WIDTH_MAJOR, &t->width_major);
++	libevdev_fetch_slot_value(evdev, slot, ABS_MT_WIDTH_MINOR, &t->width_minor);
++	libevdev_fetch_slot_value(evdev, slot, ABS_MT_ORIENTATION, &t->orientation);
+ 
+ 	/* The kernel slot value persists across touches but evdev only
+ 	 * sends events on changes. If the value changed while our fd was
+diff --git i/src/evdev-mt-touchpad.h w/src/evdev-mt-touchpad.h
+index 73be7b92..2477b064 100644
+--- i/src/evdev-mt-touchpad.h
++++ w/src/evdev-mt-touchpad.h
+@@ -206,6 +206,8 @@ struct tp_touch {
+ 	int pressure;
+ 	bool is_tool_palm; /* MT_TOOL_PALM */
+ 	int major, minor;
++	int width_major, width_minor;
++	int orientation;
+ 
+ 	bool was_down; /* if distance == 0, false for pure hovering
+ 			  touches */

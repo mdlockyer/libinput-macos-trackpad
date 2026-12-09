@@ -1,0 +1,375 @@
+diff --git i/src/evdev-mt-touchpad-gestures.c w/src/evdev-mt-touchpad-gestures.c
+index e7a26ffa..c42362b0 100644
+--- i/src/evdev-mt-touchpad-gestures.c
++++ w/src/evdev-mt-touchpad-gestures.c
+@@ -36,8 +36,10 @@ enum gesture_cancelled {
+ #define QUICK_GESTURE_HOLD_TIMEOUT usec_from_millis(40)
+ #define DEFAULT_GESTURE_HOLD_TIMEOUT usec_from_millis(180)
+ #define DEFAULT_GESTURE_SWITCH_TIMEOUT usec_from_millis(100)
++#define APPLE_SCROLL_SWITCH_TIMEOUT usec_from_millis(40)
+ #define DEFAULT_GESTURE_SWIPE_TIMEOUT usec_from_millis(150)
+ #define DEFAULT_GESTURE_PINCH_TIMEOUT usec_from_millis(300)
++#define APPLE_GESTURE_PINCH_TIMEOUT usec_from_millis(180)
+ #define DRAG_3FG_OR_SWIPE_TIMEOUT usec_from_millis(80)
+ 
+ #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
+@@ -691,8 +693,12 @@ tp_gesture_apply_scroll_constraints(struct tp_dispatch *tp,
+ 	struct phys_coords delta_mm, vector;
+ 	double vector_decay, vector_length, slope;
+ 
+-	const usec_t ACTIVE_THRESHOLD = usec_from_millis(100),
+-		     INACTIVE_THRESHOLD = usec_from_millis(50),
++	const bool is_apple =
++		evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD);
++	const usec_t ACTIVE_THRESHOLD =
++			     is_apple ? usec_from_millis(50) : usec_from_millis(100),
++		     INACTIVE_THRESHOLD =
++			     is_apple ? usec_from_millis(25) : usec_from_millis(50),
+ 		     EVENT_TIMEOUT = usec_from_millis(100);
+ 
+ 	/* Both axes active == true means free scrolling is enabled */
+@@ -791,7 +797,8 @@ tp_gesture_apply_scroll_constraints(struct tp_dispatch *tp,
+ 	/* If vector is big enough in a diagonal direction, always unlock
+ 	 * both axes regardless of thresholds
+ 	 */
+-	if (vector_length > 5.0 && slope < 1.73 && slope >= 0.57) {
++	const double breakout_length = is_apple ? 8.0 : 5.0;
++	if (vector_length > breakout_length && slope < 1.73 && slope >= 0.57) {
+ 		tp->scroll.active.v = true;
+ 		tp->scroll.active.h = true;
+ 	}
+@@ -807,8 +814,10 @@ tp_gesture_apply_scroll_constraints(struct tp_dispatch *tp,
+ 
+ 	/* If we haven't determined an axis, use the slope in the meantime */
+ 	if (!tp->scroll.active.h && !tp->scroll.active.v) {
+-		delta->x = (slope >= DEGREE_60) ? 0.0 : delta->x;
+-		delta->y = (slope < DEGREE_30) ? 0.0 : delta->y;
++		const double lock_hi = is_apple ? 2.48 : DEGREE_60; /* ~68 deg vs 60 deg */
++		const double lock_lo = is_apple ? 0.40 : DEGREE_30; /* ~22 deg vs 30 deg */
++		delta->x = (slope >= lock_hi) ? 0.0 : delta->x;
++		delta->y = (slope < lock_lo) ? 0.0 : delta->y;
+ 	}
+ }
+ 
+@@ -1711,6 +1720,56 @@ tp_gesture_3fg_drag_or_swipe_timeout(usec_t now, void *data)
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT, now);
+ }
+ 
++static bool
++tp_gesture_is_pinch(struct tp_dispatch *tp)
++{
++	struct tp_touch *first = tp->gesture.touches[0],
++			*second = tp->gesture.touches[1];
++	uint32_t dir1, dir2;
++	struct phys_coords first_moved, second_moved;
++	double first_mm, second_mm;
++
++	dir1 = tp_gesture_get_direction(tp, first);
++	dir2 = tp_gesture_get_direction(tp, second);
++	if (tp_gesture_same_directions(dir1, dir2))
++		return false;
++
++	first_moved = tp_gesture_mm_moved(tp, first);
++	first_mm = hypot(first_moved.x, first_moved.y);
++	if (first_mm < PINCH_DISAMBIGUATION_MOVE_THRESHOLD)
++		return false;
++
++	second_moved = tp_gesture_mm_moved(tp, second);
++	second_mm = hypot(second_moved.x, second_moved.y);
++	if (second_mm < PINCH_DISAMBIGUATION_MOVE_THRESHOLD)
++		return false;
++
++	/* On Apple touchpads, require genuine inter-finger distance change
++	 * relative to centroid translation so slightly angled 2-finger scrolls
++	 * never misfire into pinch-to-zoom.
++	 */
++	if (evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD)) {
++		struct device_float_coords d0_raw =
++			device_delta(first->gesture.initial, second->gesture.initial);
++		struct device_float_coords d1_raw =
++			device_delta(first->point, second->point);
++		struct phys_coords d0_mm = tp_phys_delta(tp, d0_raw);
++		struct phys_coords d1_mm = tp_phys_delta(tp, d1_raw);
++		double delta_dist = fabs(hypot(d1_mm.x, d1_mm.y) -
++					 hypot(d0_mm.x, d0_mm.y));
++		struct phys_coords center_mm = {
++			.x = (first_moved.x + second_moved.x) * 0.5,
++			.y = (first_moved.y + second_moved.y) * 0.5,
++		};
++		double center_move = hypot(center_mm.x, center_mm.y);
++
++		if (delta_dist < 2.0 || delta_dist <= 0.6 * center_move)
++			return false;
++	}
++
++	return true;
++}
++
+ static void
+ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1722,6 +1781,8 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	double first_mm, second_mm; /* movement since gesture start in mm */
+ 	double min_move = 1.5; /* min movement threshold in mm - count this touch */
+ 	double max_move = 4.0; /* max movement threshold in mm - ignore other touch */
++	const bool is_apple =
++		evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD);
+ 	bool is_hold_and_motion;
+ 
+ 	first_moved = tp_gesture_mm_moved(tp, first);
+@@ -1772,10 +1833,25 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	delta.y = abs(first->point.y - second->point.y);
+ 	distance_mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
+ 
+-	/* If both touches moved less than a mm, we cannot decide yet */
+-	if (first_mm < 1 && second_mm < 1)
++	/* On Apple touchpads, allow parallel 2-finger scrolling to engage at
++	 * 0.5mm instead of waiting for 1.5mm on both fingers, while keeping
++	 * the full 1.5mm threshold for pinch and resting-thumb detection.
++	 */
++	const double min_either = (is_apple && tp->gesture.finger_count == 2) ? 0.5 : 1.0;
++	if (first_mm < min_either && second_mm < min_either)
+ 		return;
+ 
++	if (is_apple && tp->gesture.finger_count == 2 &&
++	    first_mm >= 0.5 && second_mm >= 0.5 &&
++	    (first_mm < min_move || second_mm < min_move)) {
++		dir1 = tp_gesture_get_direction(tp, first);
++		dir2 = tp_gesture_get_direction(tp, second);
++		if (tp_gesture_same_directions(dir1, dir2)) {
++			tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
++			return;
++		}
++	}
++
+ 	/* If both touches are within 7mm vertically and 40mm horizontally
+ 	 * past the timeout, assume scroll/swipe */
+ 	if ((!tp->gesture.enabled || (distance_mm.x < 40.0 && distance_mm.y < 7.0)) &&
+@@ -1871,7 +1947,8 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	 * the same way, this is a scroll or swipe.
+ 	 */
+ 	if (tp->gesture.finger_count > tp->num_slots ||
+-	    tp_gesture_same_directions(dir1, dir2)) {
++	    tp_gesture_same_directions(dir1, dir2) ||
++	    (is_apple && tp->gesture.finger_count == 2 && !tp_gesture_is_pinch(tp))) {
+ 		if (tp->gesture.finger_count == 2) {
+ 			tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
+ 			return;
+@@ -1894,33 +1971,6 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
+ }
+ 
+-static bool
+-tp_gesture_is_pinch(struct tp_dispatch *tp)
+-{
+-	struct tp_touch *first = tp->gesture.touches[0],
+-			*second = tp->gesture.touches[1];
+-	uint32_t dir1, dir2;
+-	struct phys_coords first_moved, second_moved;
+-	double first_mm, second_mm;
+-
+-	dir1 = tp_gesture_get_direction(tp, first);
+-	dir2 = tp_gesture_get_direction(tp, second);
+-	if (tp_gesture_same_directions(dir1, dir2))
+-		return false;
+-
+-	first_moved = tp_gesture_mm_moved(tp, first);
+-	first_mm = hypot(first_moved.x, first_moved.y);
+-	if (first_mm < PINCH_DISAMBIGUATION_MOVE_THRESHOLD)
+-		return false;
+-
+-	second_moved = tp_gesture_mm_moved(tp, second);
+-	second_mm = hypot(second_moved.x, second_moved.y);
+-	if (second_mm < PINCH_DISAMBIGUATION_MOVE_THRESHOLD)
+-		return false;
+-
+-	return true;
+-}
+-
+ static void
+ tp_gesture_handle_state_none(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -2021,78 +2071,24 @@ tp_gesture_handle_state_pointer_motion(struct tp_dispatch *tp, usec_t time)
+ }
+ 
+ static void
+-tp_gesture_handle_state_scroll_start(struct tp_dispatch *tp, usec_t time)
++tp_gesture_post_scroll_delta(struct tp_dispatch *tp,
++			     struct device_float_coords *raw,
++			     struct normalized_coords *delta,
++			     usec_t time)
+ {
+-	struct device_float_coords raw;
+-	struct normalized_coords delta;
+-
+-	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
+-		return;
+-
+-	/* We may confuse a pinch for a scroll initially,
+-	 * allow ourselves to correct our guess.
+-	 */
+-	if (usec_cmp(time,
+-		     usec_add(tp->gesture.initial_time,
+-			      DEFAULT_GESTURE_PINCH_TIMEOUT)) < 0 &&
+-	    tp_gesture_is_pinch(tp)) {
+-		tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
+-		return;
+-	}
+-
+-	raw = tp_get_average_touches_delta(tp);
+-
+-	/* scroll is not accelerated by default */
+-	delta = tp_filter_scroll(tp, &raw, time);
+-
+-	if (normalized_is_zero(delta))
+-		return;
+-
+-	tp_gesture_init_scroll(tp);
+-	tp->gesture.state = GESTURE_STATE_SCROLL;
+-}
+-
+-static void
+-tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+-{
+-	struct device_float_coords raw;
+-	struct normalized_coords delta;
+-
+-	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
+-		return;
+-
+-	/* We may confuse a pinch for a scroll initially,
+-	 * allow ourselves to correct our guess.
+-	 */
+-	if (usec_cmp(time,
+-		     usec_add(tp->gesture.initial_time,
+-			      DEFAULT_GESTURE_PINCH_TIMEOUT)) < 0 &&
+-	    tp_gesture_is_pinch(tp)) {
+-		tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
+-		return;
+-	}
+-
+-	raw = tp_get_average_touches_delta(tp);
+-
+-	/* scroll is not accelerated by default */
+-	delta = tp_filter_scroll(tp, &raw, time);
+-
+-	if (normalized_is_zero(delta))
+-		return;
+-
+-	tp_gesture_apply_scroll_constraints(tp, &raw, &delta, time);
++	tp_gesture_apply_scroll_constraints(tp, raw, delta, time);
+ 	evdev_post_scroll(tp->device,
+ 			  time,
+ 			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
+-			  &delta);
++			  delta);
+ 
+ 	/* Record axis-constrained raw scroll samples for peel-off-resistant
+ 	 * two-stage momentum launch velocity estimation.
+ 	 */
+-	struct device_float_coords constrained_raw = raw;
+-	if (delta.x == 0.0)
++	struct device_float_coords constrained_raw = *raw;
++	if (delta->x == 0.0)
+ 		constrained_raw.x = 0.0;
+-	if (delta.y == 0.0)
++	if (delta->y == 0.0)
+ 		constrained_raw.y = 0.0;
+ 
+ 	if (!device_float_is_zero(constrained_raw)) {
+@@ -2122,6 +2118,77 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+ 	}
+ }
+ 
++static void
++tp_gesture_handle_state_scroll_start(struct tp_dispatch *tp, usec_t time)
++{
++	struct device_float_coords raw;
++	struct normalized_coords delta;
++	const bool is_apple =
++		evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD);
++	const usec_t pinch_timeout =
++		is_apple ? APPLE_GESTURE_PINCH_TIMEOUT : DEFAULT_GESTURE_PINCH_TIMEOUT;
++
++	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
++		return;
++
++	/* We may confuse a pinch for a scroll initially,
++	 * allow ourselves to correct our guess.
++	 */
++	if (usec_cmp(time, usec_add(tp->gesture.initial_time, pinch_timeout)) < 0 &&
++	    tp_gesture_is_pinch(tp)) {
++		tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++		return;
++	}
++
++	raw = tp_get_average_touches_delta(tp);
++
++	/* scroll is not accelerated by default */
++	delta = tp_filter_scroll(tp, &raw, time);
++
++	if (normalized_is_zero(delta))
++		return;
++
++	tp_gesture_init_scroll(tp);
++	tp->gesture.state = GESTURE_STATE_SCROLL;
++
++	/* Emit the start frame immediately on Apple pads instead of dropping it. */
++	if (is_apple)
++		tp_gesture_post_scroll_delta(tp, &raw, &delta, time);
++}
++
++static void
++tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
++{
++	struct device_float_coords raw;
++	struct normalized_coords delta;
++	const usec_t pinch_timeout =
++		evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD)
++			? APPLE_GESTURE_PINCH_TIMEOUT
++			: DEFAULT_GESTURE_PINCH_TIMEOUT;
++
++	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
++		return;
++
++	/* We may confuse a pinch for a scroll initially,
++	 * allow ourselves to correct our guess.
++	 */
++	if (usec_cmp(time, usec_add(tp->gesture.initial_time, pinch_timeout)) < 0 &&
++	    tp_gesture_is_pinch(tp)) {
++		tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++		return;
++	}
++
++	raw = tp_get_average_touches_delta(tp);
++
++	/* scroll is not accelerated by default */
++	delta = tp_filter_scroll(tp, &raw, time);
++
++	if (normalized_is_zero(delta))
++		return;
++
++	tp_gesture_post_scroll_delta(tp, &raw, &delta, time);
++}
++
+ static void
+ tp_gesture_handle_state_swipe_start(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -2650,10 +2717,16 @@ tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time)
+ 			}
+ 			/* Else debounce finger changes */
+ 		} else if (active_touches != tp->gesture.finger_count_pending) {
++			usec_t timeout = DEFAULT_GESTURE_SWITCH_TIMEOUT;
++			if (evdev_device_has_model_quirk(tp->device,
++							 QUIRK_MODEL_APPLE_TOUCHPAD) &&
++			    tp->gesture.state == GESTURE_STATE_SCROLL &&
++			    active_touches == 1)
++				timeout = APPLE_SCROLL_SWITCH_TIMEOUT;
+ 			tp->gesture.finger_count_pending = active_touches;
+ 			libinput_timer_set(
+ 				&tp->gesture.finger_count_switch_timer,
+-				usec_add(time, DEFAULT_GESTURE_SWITCH_TIMEOUT));
++				usec_add(time, timeout));
+ 		}
+ 	} else {
+ 		tp->gesture.finger_count_pending = 0;

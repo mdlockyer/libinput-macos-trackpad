@@ -1,0 +1,352 @@
+diff --git i/src/evdev-mt-touchpad-gestures.c w/src/evdev-mt-touchpad-gestures.c
+index c42362b0..5d3d36c9 100644
+--- i/src/evdev-mt-touchpad-gestures.c
++++ w/src/evdev-mt-touchpad-gestures.c
+@@ -527,6 +527,67 @@ tp_get_raw_pointer_motion(struct tp_dispatch *tp)
+ {
+ 	struct device_float_coords raw;
+ 
++	/* When an Apple clickpad is held down and a lower thumb is clicking
++	 * while an upper finger (>15mm above) drags, exclude the lower thumb
++	 * so its micro-slip cannot fight the dragging finger.
++	 */
++	if (tp->buttons.is_clickpad && tp->buttons.state &&
++	    evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD)) {
++		struct tp_touch *t, *lowest = NULL;
++		unsigned int nactive = 0;
++
++		tp_for_each_touch(tp, t) {
++			if (!tp_touch_active(tp, t))
++				continue;
++			nactive++;
++			if (!lowest || t->point.y > lowest->point.y)
++				lowest = t;
++		}
++
++		if (nactive >= 2 && lowest) {
++			double w = 0.0, h = 0.0;
++			struct phys_coords mm = { 0.0, 0.0 };
++			struct device_coords bottom25;
++			bool has_upper = false;
++
++			evdev_device_get_size(tp->device, &w, &h);
++			mm.y = h * 0.75;
++			bottom25 = evdev_device_mm_to_units(tp->device, &mm);
++
++			if (lowest->point.y >= bottom25.y) {
++				tp_for_each_touch(tp, t) {
++					struct device_coords sep;
++					struct phys_coords sep_mm;
++
++					if (t == lowest || !tp_touch_active(tp, t))
++						continue;
++					if (t->point.y >= lowest->point.y)
++						continue;
++					sep.x = 0;
++					sep.y = lowest->point.y - t->point.y;
++					sep_mm = evdev_device_unit_delta_to_mm(tp->device, &sep);
++					if (sep_mm.y > 15.0) {
++						has_upper = true;
++						break;
++					}
++				}
++			}
++
++			if (has_upper) {
++				struct device_float_coords sum = { 0.0, 0.0 };
++				tp_for_each_touch(tp, t) {
++					struct device_coords d;
++					if (t == lowest || !tp_touch_active(tp, t) || !t->dirty)
++						continue;
++					d = tp_get_delta(t);
++					sum.x += d.x;
++					sum.y += d.y;
++				}
++				return sum;
++			}
++		}
++	}
++
+ 	/* When a clickpad is clicked, combine motion of all active touches */
+ 	if (tp->buttons.is_clickpad && tp->buttons.state)
+ 		raw = tp_get_combined_touches_delta(tp);
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index ff1abaaf..79863e2a 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -45,6 +45,19 @@
+ #define APPLE_DWT_CENTER_TIMEOUT usec_from_millis(100)
+ #define APPLE_DWT_SIDE_MARGIN_MM 18.0
+ #define APPLE_DWT_MAX_FINGERTIP_SIZE 450
++
++/* Calibrated from Mac14,7 Apple MTP ABS_MT_PRESSURE telemetry:
++ * normal pointing p95=47 (max=67), p95 dP/dt=0.76 u/ms;
++ * click actuation 126-146 with 30ms pre-click pressure 50-109 and dP/dt 1.28-5.41 u/ms.
++ */
++#define APPLE_FORCE_PIN_MIN 55
++#define APPLE_FORCE_PIN_DP_DT 1.0
++#define APPLE_FORCE_PIN_HIGH 75
++#define APPLE_FORCE_UNPIN_DROP 45
++#define APPLE_FORCE_PIN_MAX_SPEED_MM_S 25.0
++#define APPLE_FORCE_PRECLICK_TIMEOUT usec_from_millis(120)
++#define APPLE_FORCE_RELEASE_TIMEOUT usec_from_millis(45)
++#define APPLE_FORCE_RELEASE_UNPIN_MM 1.2
+ #define FAKE_FINGER_OVERFLOW bit(7)
+ #define THUMB_IGNORE_SPEED_THRESHOLD 20 /* mm/s */
+ 
+@@ -393,6 +406,12 @@ tp_new_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	t->palm.state = PALM_NONE;
+ 	t->state = TOUCH_HOVERING;
+ 	t->pinned.is_pinned = false;
++	t->pinned.is_pre_click = false;
++	t->pinned.timeout = usec_from_uint64_t(0);
++	t->pinned.unpin_radius_mm = 1.5;
++	t->force.current = 0;
++	t->force.prev = 0;
++	t->force.prev_time = usec_from_uint64_t(0);
+ 	t->speed.last_speed = 0;
+ 	t->speed.exceeded_count = 0;
+ 	t->hysteresis.x_motion_history = 0;
+@@ -485,6 +504,11 @@ tp_end_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	t->palm.state = PALM_NONE;
+ 	t->state = TOUCH_END;
+ 	t->pinned.is_pinned = false;
++	t->pinned.is_pre_click = false;
++	t->pinned.timeout = usec_from_uint64_t(0);
++	t->force.current = 0;
++	t->force.prev = 0;
++	t->force.prev_time = usec_from_uint64_t(0);
+ 	t->palm.time = usec_from_uint64_t(0);
+ 	t->speed.exceeded_count = 0;
+ 	tp->queued |= TOUCHPAD_EVENT_MOTION;
+@@ -582,7 +606,10 @@ tp_process_absolute(struct tp_dispatch *tp, const struct evdev_event *e, usec_t
+ 		}
+ 		break;
+ 	case EVDEV_ABS_MT_PRESSURE:
+-		t->pressure = e->value;
++		if (tp->pressure.has_force)
++			t->force.current = e->value;
++		else
++			t->pressure = e->value;
+ 		t->dirty = true;
+ 		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
+ 		break;
+@@ -795,22 +822,82 @@ tp_process_msc(struct tp_dispatch *tp, const struct evdev_event *e, usec_t time)
+ }
+ 
+ static void
+-tp_unpin_finger(const struct tp_dispatch *tp, struct tp_touch *t)
++tp_update_force_pinning(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
++{
++	double dp_dt = 0.0;
++
++	if (!tp->pressure.has_force)
++		return;
++
++	if (!usec_is_zero(t->force.prev_time) &&
++	    usec_cmp(time, t->force.prev_time) > 0) {
++		double dt_ms =
++			(double)usec_as_uint64_t(usec_delta(time, t->force.prev_time)) /
++			1000.0;
++		if (dt_ms >= 1.0 && dt_ms <= 40.0)
++			dp_dt = (double)(t->force.current - t->force.prev) / dt_ms;
++	}
++
++	t->force.prev = t->force.current;
++	t->force.prev_time = time;
++
++	if (tp->buttons.state != 0)
++		return;
++
++	if (t->pinned.is_pinned && t->pinned.is_pre_click) {
++		if (t->force.current < APPLE_FORCE_UNPIN_DROP) {
++			t->pinned.is_pinned = false;
++			t->pinned.is_pre_click = false;
++			t->pinned.timeout = usec_from_uint64_t(0);
++		}
++		return;
++	}
++
++	if (t->state != TOUCH_UPDATE || t->pinned.is_pinned)
++		return;
++
++	if (t->speed.last_speed >= APPLE_FORCE_PIN_MAX_SPEED_MM_S)
++		return;
++
++	if ((t->force.current >= APPLE_FORCE_PIN_MIN && dp_dt >= APPLE_FORCE_PIN_DP_DT) ||
++	    t->force.current >= APPLE_FORCE_PIN_HIGH) {
++		t->pinned.is_pinned = true;
++		t->pinned.is_pre_click = true;
++		t->pinned.center = t->point;
++		t->pinned.time = time;
++		t->pinned.timeout = APPLE_FORCE_PRECLICK_TIMEOUT;
++		t->pinned.unpin_radius_mm = 1.5;
++	}
++}
++
++static void
++tp_unpin_finger(const struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
+ 	struct phys_coords mm;
+ 	struct device_coords delta;
++	double radius;
+ 
+ 	if (!t->pinned.is_pinned)
+ 		return;
+ 
++	if (!usec_is_zero(t->pinned.timeout) &&
++	    usec_cmp(time, usec_add(t->pinned.time, t->pinned.timeout)) >= 0) {
++		t->pinned.is_pinned = false;
++		t->pinned.is_pre_click = false;
++		t->pinned.timeout = usec_from_uint64_t(0);
++		return;
++	}
++
+ 	delta.x = abs(t->point.x - t->pinned.center.x);
+ 	delta.y = abs(t->point.y - t->pinned.center.y);
+ 
+ 	mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
+ 
+-	/* 1.5mm movement -> unpin */
+-	if (hypot(mm.x, mm.y) >= 1.5) {
++	radius = t->pinned.unpin_radius_mm > 0.0 ? t->pinned.unpin_radius_mm : 1.5;
++	if (hypot(mm.x, mm.y) >= radius) {
+ 		t->pinned.is_pinned = false;
++		t->pinned.is_pre_click = false;
++		t->pinned.timeout = usec_from_uint64_t(0);
+ 		return;
+ 	}
+ }
+@@ -821,8 +908,29 @@ tp_pin_fingers(struct tp_dispatch *tp)
+ 	struct tp_touch *t;
+ 
+ 	tp_for_each_touch(tp, t) {
++		if (!t->pinned.is_pinned || !t->pinned.is_pre_click)
++			t->pinned.center = t->point;
+ 		t->pinned.is_pinned = true;
++		t->pinned.is_pre_click = false;
++		t->pinned.timeout = usec_from_uint64_t(0);
++		t->pinned.unpin_radius_mm = 1.5;
++	}
++}
++
++static void
++tp_pin_fingers_release(struct tp_dispatch *tp, usec_t time)
++{
++	struct tp_touch *t;
++
++	tp_for_each_touch(tp, t) {
++		if (t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE)
++			continue;
++		t->pinned.is_pinned = true;
++		t->pinned.is_pre_click = false;
+ 		t->pinned.center = t->point;
++		t->pinned.time = time;
++		t->pinned.timeout = APPLE_FORCE_RELEASE_TIMEOUT;
++		t->pinned.unpin_radius_mm = APPLE_FORCE_RELEASE_UNPIN_MM;
+ 	}
+ }
+ 
+@@ -1855,7 +1963,8 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 
+ 		tp_calculate_motion_speed(tp, t, time);
+ 
+-		tp_unpin_finger(tp, t);
++		tp_update_force_pinning(tp, t, time);
++		tp_unpin_finger(tp, t, time);
+ 
+ 		if (t->state == TOUCH_BEGIN) {
+ 			have_new_touch = true;
+@@ -1887,6 +1996,12 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 		tp_pin_fingers(tp);
+ 	}
+ 
++	if ((tp->queued & TOUCHPAD_EVENT_BUTTON_RELEASE) && tp->buttons.is_clickpad &&
++	    tp->buttons.state == 0 &&
++	    evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD)) {
++		tp_pin_fingers_release(tp, time);
++	}
++
+ 	tp_gesture_update_finger_state(tp, time);
+ }
+ 
+@@ -3769,7 +3884,8 @@ tp_read_palm_pressure_prop(struct tp_dispatch *tp, const struct evdev_device *de
+ static inline void
+ tp_init_palmdetect_pressure(struct tp_dispatch *tp, struct evdev_device *device)
+ {
+-	if (!libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE)) {
++	if (tp->pressure.has_force ||
++	    !libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE)) {
+ 		tp->palm.use_pressure = false;
+ 		return;
+ 	}
+@@ -3961,6 +4077,11 @@ tp_init_pressure(struct tp_dispatch *tp, struct evdev_device *device)
+ 	struct quirk_range r;
+ 	int hi, lo;
+ 
++	if (tp->pressure.has_force) {
++		tp->pressure.use_pressure = false;
++		return;
++	}
++
+ 	code = tp->has_mt ? ABS_MT_PRESSURE : ABS_PRESSURE;
+ 	if (!libevdev_has_event_code(device->evdev, EV_ABS, code)) {
+ 		tp->pressure.use_pressure = false;
+@@ -4051,16 +4172,18 @@ tp_init_pressurepad(struct tp_dispatch *tp, struct evdev_device *device)
+ {
+ 	/* On traditional touchpads, the pressure value equals contact
+ 	 * size. On PressurePads, pressure is a real physical axis for the
+-	 * force down. So we disable it here because we don't do anything
+-	 * with it anyway and using it for touch size messes things up.
+-	 *
+-	 * The kernel/udev set the resolution to non-zero on those devices
+-	 * to indicate that the value is in a known axis space.
+-	 *
+-	 * See also #562
++	 * force down. On Apple Force Touch pads, keep ABS_MT_PRESSURE active
++	 * exclusively as a dedicated force-pinning channel while leaving
++	 * pressure-based touch/palm detection disabled.
+ 	 */
+ 	if (libevdev_has_property(device->evdev, INPUT_PROP_PRESSUREPAD) ||
+ 	    libevdev_get_abs_resolution(device->evdev, ABS_MT_PRESSURE) != 0) {
++		if (evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++		    libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE)) {
++			tp->pressure.has_force = true;
++			libevdev_disable_event_code(device->evdev, EV_ABS, ABS_PRESSURE);
++			return;
++		}
+ 		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE);
+ 		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_PRESSURE);
+ 	}
+diff --git i/src/evdev-mt-touchpad.h w/src/evdev-mt-touchpad.h
+index 92b3de53..73be7b92 100644
+--- i/src/evdev-mt-touchpad.h
++++ w/src/evdev-mt-touchpad.h
+@@ -243,9 +243,19 @@ struct tp_touch {
+ 	 */
+ 	struct {
+ 		bool is_pinned;
++		bool is_pre_click;
+ 		struct device_coords center;
++		usec_t time;
++		usec_t timeout;
++		double unpin_radius_mm;
+ 	} pinned;
+ 
++	struct {
++		int current;
++		int prev;
++		usec_t prev_time;
++	} force;
++
+ 	/* Software-button state and timeout if applicable */
+ 	struct {
+ 		enum button_state state;
+@@ -344,6 +354,7 @@ struct tp_dispatch {
+ 	   if pressure then goes below low -> touch up */
+ 	struct {
+ 		bool use_pressure;
++		bool has_force;
+ 		int high;
+ 		int low;
+ 	} pressure;
