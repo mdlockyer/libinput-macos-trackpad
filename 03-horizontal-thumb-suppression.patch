@@ -1,30 +1,61 @@
 diff --git i/src/evdev-mt-touchpad-thumb.c w/src/evdev-mt-touchpad-thumb.c
-index 876fe80..0b967f1 100644
+index 876fe801..4d695acc 100644
 --- i/src/evdev-mt-touchpad-thumb.c
 +++ w/src/evdev-mt-touchpad-thumb.c
-@@ -107,6 +107,21 @@ tp_thumb_detect_pressure_size(const struct tp_dispatch *tp, const struct tp_touc
+@@ -107,6 +107,52 @@ tp_thumb_detect_pressure_size(const struct tp_dispatch *tp, const struct tp_touc
  	return is_thumb;
  }
  
 +static bool
 +tp_thumb_is_horizontal_thumb(const struct tp_dispatch *tp, const struct tp_touch *t)
 +{
++	int min_major;
++
 +	/* On wide Apple touchpads with touch-size reporting, a horizontal
 +	 * resting/clicking thumb in the bottom 15% has major > minor (wide
 +	 * ellipse), whereas pointing fingers have major < minor.
 +	 */
-+	if (!tp->palm.use_size)
++	if (!tp->palm.use_size ||
++	    !evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD))
 +		return false;
++
++	min_major = max(1, (int)(tp->palm.size_threshold * 35 / 90));
 +
 +	return t->point.y >= tp->thumb.upper_thumb_line &&
 +	       t->major > t->minor &&
-+	       t->major >= 350;
++	       t->major >= min_major;
++}
++
++static bool
++tp_thumb_has_finger_above(const struct tp_dispatch *tp, const struct tp_touch *t)
++{
++	const struct tp_touch *other;
++
++	tp_for_each_touch(tp, other) {
++		struct device_coords delta;
++		struct phys_coords mm;
++
++		if (other == t || other->state == TOUCH_NONE ||
++		    other->state == TOUCH_HOVERING || other->palm.state != PALM_NONE)
++			continue;
++
++		if (other->point.y >= t->point.y)
++			continue;
++
++		delta.x = 0;
++		delta.y = t->point.y - other->point.y;
++		mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
++		if (mm.y > 15.0)
++			return true;
++	}
++
++	return false;
 +}
 +
  static bool
  tp_thumb_needs_jail(const struct tp_dispatch *tp, const struct tp_touch *t)
  {
-@@ -114,6 +129,9 @@ tp_thumb_needs_jail(const struct tp_dispatch *tp, const struct tp_touch *t)
+@@ -114,6 +160,9 @@ tp_thumb_needs_jail(const struct tp_dispatch *tp, const struct tp_touch *t)
  	    tp->scroll.method == LIBINPUT_CONFIG_SCROLL_EDGE)
  		return false;
  
@@ -34,19 +65,22 @@ index 876fe80..0b967f1 100644
  	if (!tp_thumb_in_exclusion_area(tp, t) &&
  	    (tp->thumb.use_size || tp->thumb.use_pressure) &&
  	    !tp_thumb_detect_pressure_size(tp, t))
-@@ -222,11 +240,19 @@ tp_thumb_update_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+@@ -222,11 +271,22 @@ tp_thumb_update_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
  		return;
  	}
  
 -	/* If this touch is not the only one, thumb updates happen by context
 -	 * instead of here
 +	/* If this touch is not the only one, still promote a horizontal thumb in
-+	 * the bottom 15% straight to SUPPRESSED so pre-click rolling cannot
-+	 * drive pointer motion or trigger stray pinch gestures.
++	 * the bottom 15% straight to SUPPRESSED when another finger is clearly
++	 * above it and no multi-finger gesture is active, so pre-click rolling
++	 * cannot drive pointer motion or trigger stray pinch gestures.
  	 */
 -	if (tp->nfingers_down > 1)
 +	if (tp->nfingers_down > 1) {
-+		if (tp_thumb_is_horizontal_thumb(tp, t) &&
++		if (!tp_gesture_is_active(tp) &&
++		    tp_thumb_is_horizontal_thumb(tp, t) &&
++		    tp_thumb_has_finger_above(tp, t) &&
 +		    (tp->thumb.state == THUMB_STATE_FINGER ||
 +		     tp->thumb.state == THUMB_STATE_JAILED ||
 +		     tp->thumb.state == THUMB_STATE_PINCH)) {
@@ -57,18 +91,23 @@ index 876fe80..0b967f1 100644
  
  	/* If we arrived here by other fingers lifting off, revive current touch
  	 * if appropriate
-@@ -301,6 +327,17 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+@@ -301,6 +361,22 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
  	distance.y = abs(first->point.y - second->point.y);
  	mm = evdev_device_unit_delta_to_mm(tp->device, &distance);
  
-+	/* Keep a resting/clicking thumb in the bottom 15% suppressed when
-+	 * another finger is clearly above it (index pointing + thumb clicking).
++	/* Keep a resting/clicking thumb in the bottom 15% suppressed on Apple
++	 * touchpads when another finger is clearly above it (index pointing +
++	 * thumb clicking), without double-suppressing an already-suppressed
++	 * thumb into THUMB_STATE_DEAD on the same frame.
 +	 */
-+	if (first->point.y >= tp->thumb.upper_thumb_line &&
++	if (evdev_device_has_model_quirk(tp->device, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++	    first->point.y >= tp->thumb.upper_thumb_line &&
 +	    mm.y > 15.0 &&
 +	    (tp_thumb_is_horizontal_thumb(tp, first) ||
 +	     first->point.y >= tp->thumb.lower_thumb_line)) {
-+		tp_thumb_suppress(tp, first);
++		if (!(tp->thumb.state == THUMB_STATE_SUPPRESSED &&
++		      tp->thumb.index == first->index))
++			tp_thumb_suppress(tp, first);
 +		return;
 +	}
 +

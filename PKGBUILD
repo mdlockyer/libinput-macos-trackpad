@@ -4,10 +4,13 @@
 #                                          + distance-aware multifinger edge palm check
 #   03-horizontal-thumb-suppression.patch - keep horizontal resting/clicking thumbs jailed/suppressed
 #   04-apple-palm-size-quirk.patch       - lower SPI/MTP AttrPalmSizeThreshold from 1600 to 900
+#   05-macos-scroll-momentum.patch       - two-stage macOS scroll momentum + flick chaining + touch-to-stop
+#   06-custom-accel-low-speed-precision.patch - 256-point custom curves + relative velocity smoothing
+#   07-apple-default-scroll-curve.patch  - automatic macOS scroll curve for Apple pads when compositor sets CUSTOM motion only (GNOME/Mutter)
 
 pkgname=libinput
 pkgver=1.32.0
-pkgrel=2.2
+pkgrel=2.7
 pkgdesc="Input device management and event handling library (Apple Silicon trackpad patches)"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64 aarch64)
@@ -33,8 +36,11 @@ source=(
   02-wide-apple-edge-palm.patch
   03-horizontal-thumb-suppression.patch
   04-apple-palm-size-quirk.patch
+  05-macos-scroll-momentum.patch
+  06-custom-accel-low-speed-precision.patch
+  07-apple-default-scroll-curve.patch
 )
-b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 prepare() {
   cd libinput
@@ -42,6 +48,9 @@ prepare() {
   patch -Np1 -i ../02-wide-apple-edge-palm.patch
   patch -Np1 -i ../03-horizontal-thumb-suppression.patch
   patch -Np1 -i ../04-apple-palm-size-quirk.patch
+  patch -Np1 -i ../05-macos-scroll-momentum.patch
+  patch -Np1 -i ../06-custom-accel-low-speed-precision.patch
+  patch -Np1 -i ../07-apple-default-scroll-curve.patch
 }
 
 build() {

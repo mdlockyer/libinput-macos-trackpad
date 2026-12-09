@@ -1,0 +1,601 @@
+diff --git i/src/evdev-mt-touchpad-gestures.c w/src/evdev-mt-touchpad-gestures.c
+index ae42b513..e7a26ffa 100644
+--- i/src/evdev-mt-touchpad-gestures.c
++++ w/src/evdev-mt-touchpad-gestures.c
+@@ -152,10 +152,354 @@ tp_get_touches_delta(struct tp_dispatch *tp, bool average)
+ 	return delta;
+ }
+ 
++#define SCROLL_MOMENTUM_TICK_US usec_from_uint64_t(8333)  /* 120 Hz, synced to 60/120 Hz panels */
++#define SCROLL_MOMENTUM_RAW_TAU_MS 375.0                  /* raw velocity decay -> two-stage macOS curve */
++#define SCROLL_MOMENTUM_START_SPEED_MM_S 15.0             /* min finger speed to coast */
++#define SCROLL_MOMENTUM_RAW_STOP_SPEED_MM_S 1.5           /* raw physical safety floor */
++#define SCROLL_MOMENTUM_MAX_SPEED_MM_S 360.0              /* cap for chained flicks */
++#define SCROLL_MOMENTUM_STOP_SPEED 0.018                  /* px/ms cutoff below browser fling threshold */
++#define SCROLL_MOMENTUM_IDLE_MS 65.0                      /* pause before lift -> no momentum */
++#define SCROLL_MOMENTUM_WINDOW_MS 60.0                    /* launch velocity window */
++#define SCROLL_MOMENTUM_RECENT_MS 25.0                    /* active-brake detection window */
++#define SCROLL_MOMENTUM_SAMPLE_GAP_MS 35.0                /* break launch window on mid-gesture pause */
++#define SCROLL_MOMENTUM_CHAIN_WINDOW_MS 350.0             /* same-direction re-flick stacking window */
++#define SCROLL_MOMENTUM_CHAIN_BOOST 0.75                  /* fraction of decayed carried velocity added */
++#define SCROLL_MOMENTUM_STOP_FLUSH_US usec_from_millis(110)
++
++static double
++tp_scroll_momentum_diff_ms(usec_t later, usec_t earlier)
++{
++	if (usec_cmp(later, earlier) <= 0)
++		return 0.0;
++
++	return (double)usec_as_uint64_t(usec_delta(later, earlier)) / 1000.0;
++}
++
++static double
++tp_scroll_momentum_speed_mm_s(const struct tp_dispatch *tp,
++			      struct device_float_coords vel_units_per_ms)
++{
++	struct phys_coords mm_per_ms = tp_phys_delta(tp, vel_units_per_ms);
++
++	return hypot(mm_per_ms.x, mm_per_ms.y) * 1000.0;
++}
++
++void
++tp_scroll_momentum_clear_carry(struct tp_dispatch *tp)
++{
++	const struct device_float_coords zero = { 0.0, 0.0 };
++
++	tp->scroll.momentum.carried_vel = zero;
++	tp->scroll.momentum.carried_time = usec_from_uint64_t(0);
++}
++
++static void
++tp_scroll_momentum_reset_gesture(struct tp_dispatch *tp)
++{
++	const struct device_float_coords zero = { 0.0, 0.0 };
++
++	libinput_timer_cancel(&tp->scroll.momentum.timer);
++	tp->scroll.momentum.raw_vel = zero;
++	tp->scroll.momentum.sample_count = 0;
++	tp->scroll.momentum.sample_idx = 0;
++	tp->scroll.momentum.last_scroll_time = usec_from_uint64_t(0);
++	tp->scroll.momentum.last_tick_time = usec_from_uint64_t(0);
++	tp->scroll.momentum.active = false;
++	tp->scroll.momentum.pending_stop = false;
++}
++
++static void
++tp_scroll_momentum_reset(struct tp_dispatch *tp)
++{
++	tp_scroll_momentum_reset_gesture(tp);
++	tp_scroll_momentum_clear_carry(tp);
++}
++
++void
++tp_scroll_momentum_cancel(struct tp_dispatch *tp, usec_t time)
++{
++	const struct device_float_coords zero = { 0.0, 0.0 };
++
++	if (!tp->scroll.momentum.active)
++		return;
++
++	/* Stash pre-touch velocity so a quick same-direction re-flick can
++	 * chain momentum, while stopping visual ticks immediately and flushing
++	 * axis_stop after Chromium's ~100ms velocity window expires.
++	 */
++	tp->scroll.momentum.carried_vel = tp->scroll.momentum.raw_vel;
++	tp->scroll.momentum.carried_time = time;
++	tp->scroll.momentum.active = false;
++	tp->scroll.momentum.raw_vel = zero;
++	tp->scroll.momentum.pending_stop = true;
++	libinput_timer_set(&tp->scroll.momentum.timer,
++			   usec_add(time, SCROLL_MOMENTUM_STOP_FLUSH_US));
++}
++
++static void
++tp_scroll_momentum_timeout(usec_t now, void *data)
++{
++	struct tp_dispatch *tp = data;
++	const struct device_float_coords zero_raw = { 0.0, 0.0 };
++	struct normalized_coords step;
++	double dt_ms, decay, raw_speed_mm_s, out_speed;
++
++	if (tp->device->is_suspended ||
++	    tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG) {
++		tp_scroll_momentum_reset(tp);
++		return;
++	}
++
++	if (tp->scroll.momentum.pending_stop) {
++		tp->scroll.momentum.pending_stop = false;
++		tp->scroll.momentum.active = false;
++		tp->scroll.momentum.raw_vel = zero_raw;
++		evdev_stop_scroll(tp->device,
++				  now,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
++	if (!tp->scroll.momentum.active)
++		return;
++
++	dt_ms = tp_scroll_momentum_diff_ms(now, tp->scroll.momentum.last_tick_time);
++	if (dt_ms < 1.0)
++		dt_ms = 1.0;
++	else if (dt_ms > 32.0)
++		dt_ms = 32.0;
++	tp->scroll.momentum.last_tick_time = now;
++
++	/* Decay raw finger velocity exponentially and evaluate the scroll curve
++	 * directly, mirroring macOS IOHIDPointerScrollFilter: quadratic
++	 * fast-flick speed sheds quickly while slow speed glides smoothly
++	 * along the linear tail without finger-history lag.
++	 */
++	decay = exp(-dt_ms / SCROLL_MOMENTUM_RAW_TAU_MS);
++	tp->scroll.momentum.raw_vel.x *= decay;
++	tp->scroll.momentum.raw_vel.y *= decay;
++
++	raw_speed_mm_s = tp_scroll_momentum_speed_mm_s(tp, tp->scroll.momentum.raw_vel);
++	if (raw_speed_mm_s < SCROLL_MOMENTUM_RAW_STOP_SPEED_MM_S) {
++		tp->scroll.momentum.active = false;
++		tp->scroll.momentum.raw_vel = zero_raw;
++		evdev_stop_scroll(tp->device,
++				  now,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
++	step = tp_filter_scroll_momentum(tp, &tp->scroll.momentum.raw_vel, dt_ms, now);
++
++	out_speed = hypot(step.x, step.y) / dt_ms;
++	if (out_speed < SCROLL_MOMENTUM_STOP_SPEED) {
++		tp->scroll.momentum.active = false;
++		tp->scroll.momentum.raw_vel = zero_raw;
++		evdev_stop_scroll(tp->device,
++				  now,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
++	evdev_post_scroll(tp->device,
++			  now,
++			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
++			  &step);
++
++	libinput_timer_set(&tp->scroll.momentum.timer,
++			   usec_add(now, SCROLL_MOMENTUM_TICK_US));
++}
++
++static struct device_float_coords
++tp_scroll_momentum_estimate_launch(struct tp_dispatch *tp, usec_t time)
++{
++	const struct device_float_coords zero = { 0.0, 0.0 };
++	const size_t cap = ARRAY_LENGTH(tp->scroll.momentum.samples);
++	size_t count = tp->scroll.momentum.sample_count;
++	if (count == 0)
++		return zero;
++
++	size_t newest = (tp->scroll.momentum.sample_idx + cap - 1) % cap;
++	struct device_float_coords ref = tp->scroll.momentum.samples[newest].delta;
++	usec_t prev_time = tp->scroll.momentum.samples[newest].time;
++
++	double win_x = 0.0, win_y = 0.0, win_dt = 0.0;
++	double trim_x = 0.0, trim_y = 0.0, trim_dt = 0.0;
++	double rec_x = 0.0, rec_y = 0.0, rec_dt = 0.0;
++	size_t win_n = 0, rec_n = 0;
++
++	double last_dt_ms = (double)usec_as_uint64_t(tp->scroll.momentum.samples[newest].dt) / 1000.0;
++	if (last_dt_ms < 1.0)
++		last_dt_ms = 1.0;
++	double last_speed = hypot(ref.x, ref.y) / last_dt_ms;
++
++	for (size_t offset = 0; offset < count; offset++) {
++		size_t idx = (newest + cap - offset) % cap;
++		const typeof(tp->scroll.momentum.samples[0]) *s =
++			&tp->scroll.momentum.samples[idx];
++
++		if (usec_cmp(s->time, time) > 0)
++			break;
++
++		double age_ms = tp_scroll_momentum_diff_ms(time, s->time);
++		if (offset > 0 && age_ms > SCROLL_MOMENTUM_WINDOW_MS)
++			break;
++
++		if (offset > 0) {
++			double gap_ms = tp_scroll_momentum_diff_ms(prev_time, s->time);
++			if (gap_ms > SCROLL_MOMENTUM_SAMPLE_GAP_MS)
++				break;
++			if (ref.x * s->delta.x + ref.y * s->delta.y <= 0.0)
++				break;
++		}
++
++		double s_dt_ms = (double)usec_as_uint64_t(s->dt) / 1000.0;
++		if (s_dt_ms < 1.0)
++			s_dt_ms = 1.0;
++
++		win_x += s->delta.x;
++		win_y += s->delta.y;
++		win_dt += s_dt_ms;
++		win_n++;
++
++		if (offset > 0) {
++			trim_x += s->delta.x;
++			trim_y += s->delta.y;
++			trim_dt += s_dt_ms;
++		}
++
++		double rec_age_ms = tp_scroll_momentum_diff_ms(
++			tp->scroll.momentum.samples[newest].time, s->time);
++		if (rec_age_ms <= SCROLL_MOMENTUM_RECENT_MS) {
++			rec_x += s->delta.x;
++			rec_y += s->delta.y;
++			rec_dt += s_dt_ms;
++			rec_n++;
++		}
++
++		prev_time = s->time;
++	}
++
++	if (win_n == 0 || win_dt <= 0.0)
++		return zero;
++
++	struct device_float_coords v_win = { win_x / win_dt, win_y / win_dt };
++	double win_speed = hypot(v_win.x, v_win.y);
++
++	/* Respect deliberate deceleration over the final ~25ms before lift. */
++	if (win_n >= 3 && rec_n >= 2 && rec_dt > 0.0) {
++		struct device_float_coords v_rec = { rec_x / rec_dt, rec_y / rec_dt };
++		if (hypot(v_rec.x, v_rec.y) < 0.45 * win_speed)
++			return v_rec;
++	}
++
++	/* Ignore a single trailing finger peel-off frame that drops sharply. */
++	if (win_n >= 3 && trim_dt > 0.0 && last_dt_ms < 20.0) {
++		struct device_float_coords v_trim = { trim_x / trim_dt, trim_y / trim_dt };
++		double trim_speed = hypot(v_trim.x, v_trim.y);
++		if (last_speed < 0.6 * trim_speed && trim_speed > win_speed)
++			return v_trim;
++	}
++
++	return v_win;
++}
++
++static void
++tp_scroll_momentum_start(struct tp_dispatch *tp, usec_t time)
++{
++	struct device_float_coords launch;
++	double idle_ms, speed;
++
++	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
++		return;
++
++	if (usec_is_zero(tp->scroll.momentum.last_scroll_time) ||
++	    tp->scroll.momentum.sample_count == 0) {
++		tp_scroll_momentum_reset(tp);
++		evdev_stop_scroll(tp->device,
++				  time,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
++	idle_ms = tp_scroll_momentum_diff_ms(time, tp->scroll.momentum.last_scroll_time);
++	launch = tp_scroll_momentum_estimate_launch(tp, time);
++
++	/* Respect axis locking so pre-lock diagonal frames cannot leak drift
++	 * onto a locked-out axis during momentum coast.
++	 */
++	bool lock_x_zero = false, lock_y_zero = false;
++	if (!tp->scroll.active.h && tp->scroll.active.v) {
++		lock_x_zero = true;
++	} else if (tp->scroll.active.h && !tp->scroll.active.v) {
++		lock_y_zero = true;
++	} else if (!tp->scroll.active.h && !tp->scroll.active.v) {
++		const size_t cap = ARRAY_LENGTH(tp->scroll.momentum.samples);
++		size_t newest = (tp->scroll.momentum.sample_idx + cap - 1) % cap;
++		struct device_float_coords ref = tp->scroll.momentum.samples[newest].delta;
++		if (ref.x == 0.0)
++			lock_x_zero = true;
++		if (ref.y == 0.0)
++			lock_y_zero = true;
++	}
++
++	if (lock_x_zero)
++		launch.x = 0.0;
++	if (lock_y_zero)
++		launch.y = 0.0;
++
++	speed = tp_scroll_momentum_speed_mm_s(tp, launch);
++
++	if (idle_ms > SCROLL_MOMENTUM_IDLE_MS || speed < SCROLL_MOMENTUM_START_SPEED_MM_S) {
++		tp_scroll_momentum_reset(tp);
++		evdev_stop_scroll(tp->device,
++				  time,
++				  LIBINPUT_POINTER_AXIS_SOURCE_FINGER);
++		return;
++	}
++
++	/* Compound same-direction repeated flicks within the chaining window. */
++	if (!usec_is_zero(tp->scroll.momentum.carried_time)) {
++		if (usec_cmp(time, tp->scroll.momentum.carried_time) >= 0) {
++			double carry_ms = tp_scroll_momentum_diff_ms(
++				time, tp->scroll.momentum.carried_time);
++			if (carry_ms <= SCROLL_MOMENTUM_CHAIN_WINDOW_MS &&
++			    (launch.x * tp->scroll.momentum.carried_vel.x +
++			     launch.y * tp->scroll.momentum.carried_vel.y) > 0.0) {
++				double carry_decay = exp(-carry_ms / SCROLL_MOMENTUM_RAW_TAU_MS);
++				if (!lock_x_zero)
++					launch.x += SCROLL_MOMENTUM_CHAIN_BOOST *
++						    tp->scroll.momentum.carried_vel.x *
++						    carry_decay;
++				if (!lock_y_zero)
++					launch.y += SCROLL_MOMENTUM_CHAIN_BOOST *
++						    tp->scroll.momentum.carried_vel.y *
++						    carry_decay;
++			}
++		}
++		tp_scroll_momentum_clear_carry(tp);
++	}
++
++	speed = tp_scroll_momentum_speed_mm_s(tp, launch);
++	if (speed > SCROLL_MOMENTUM_MAX_SPEED_MM_S) {
++		double scale = SCROLL_MOMENTUM_MAX_SPEED_MM_S / speed;
++		launch.x *= scale;
++		launch.y *= scale;
++	}
++
++	tp->scroll.momentum.raw_vel = launch;
++	tp->scroll.momentum.active = true;
++	tp->scroll.momentum.pending_stop = false;
++	tp->scroll.momentum.last_tick_time = time;
++	libinput_timer_set(&tp->scroll.momentum.timer,
++			   usec_add(time, SCROLL_MOMENTUM_TICK_US));
++}
++
+ static void
+ tp_gesture_init_scroll(struct tp_dispatch *tp)
+ {
+ 	struct phys_coords zero = { 0.0, 0.0 };
++	tp_scroll_momentum_reset_gesture(tp);
+ 	tp->scroll.active.h = false;
+ 	tp->scroll.active.v = false;
+ 	tp->scroll.duration.h = usec_from_uint64_t(0);
+@@ -851,9 +1195,14 @@ tp_gesture_handle_event_on_state_scroll(struct tp_dispatch *tp,
+ 					usec_t time)
+ {
+ 	switch (event) {
+-	case GESTURE_EVENT_RESET:
+ 	case GESTURE_EVENT_END:
++		tp_scroll_momentum_start(tp, time);
++		libinput_timer_cancel(&tp->gesture.hold_timer);
++		tp->gesture.state = GESTURE_STATE_NONE;
++		break;
++	case GESTURE_EVENT_RESET:
+ 	case GESTURE_EVENT_CANCEL:
++		tp_scroll_momentum_reset(tp);
+ 		tp_gesture_stop_twofinger_scroll(tp, time);
+ 		libinput_timer_cancel(&tp->gesture.hold_timer);
+ 		tp->gesture.state = GESTURE_STATE_NONE;
+@@ -1736,6 +2085,41 @@ tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
+ 			  time,
+ 			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
+ 			  &delta);
++
++	/* Record axis-constrained raw scroll samples for peel-off-resistant
++	 * two-stage momentum launch velocity estimation.
++	 */
++	struct device_float_coords constrained_raw = raw;
++	if (delta.x == 0.0)
++		constrained_raw.x = 0.0;
++	if (delta.y == 0.0)
++		constrained_raw.y = 0.0;
++
++	if (!device_float_is_zero(constrained_raw)) {
++		const size_t cap = ARRAY_LENGTH(tp->scroll.momentum.samples);
++		usec_t dt = usec_from_millis(8);
++
++		if (!usec_is_zero(tp->scroll.momentum.last_scroll_time) &&
++		    usec_cmp(time, tp->scroll.momentum.last_scroll_time) > 0) {
++			dt = usec_delta(time, tp->scroll.momentum.last_scroll_time);
++			if (usec_cmp(dt, usec_from_millis(50)) > 0) {
++				tp->scroll.momentum.sample_count = 0;
++				tp->scroll.momentum.sample_idx = 0;
++				dt = usec_from_millis(8);
++			}
++		}
++
++		size_t idx = tp->scroll.momentum.sample_idx;
++		tp->scroll.momentum.samples[idx].delta = constrained_raw;
++		tp->scroll.momentum.samples[idx].dt = dt;
++		tp->scroll.momentum.samples[idx].time = time;
++		tp->scroll.momentum.sample_idx = (idx + 1) % cap;
++		if (tp->scroll.momentum.sample_count < cap)
++			tp->scroll.momentum.sample_count++;
++		if (usec_is_zero(tp->scroll.momentum.last_scroll_time) ||
++		    usec_cmp(time, tp->scroll.momentum.last_scroll_time) >= 0)
++			tp->scroll.momentum.last_scroll_time = time;
++	}
+ }
+ 
+ static void
+@@ -2081,6 +2465,8 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion)
+ void
+ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time)
+ {
++	tp_scroll_momentum_reset(tp);
++
+ 	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
+ 		return;
+ 
+@@ -2479,6 +2865,15 @@ tp_init_gesture(struct tp_dispatch *tp)
+ 			    timer_name,
+ 			    tp_gesture_3fg_drag_or_swipe_timeout,
+ 			    tp);
++	snprintf(timer_name,
++		 sizeof(timer_name),
++		 "%s scroll_momentum",
++		 evdev_device_get_sysname(tp->device));
++	libinput_timer_init(&tp->scroll.momentum.timer,
++			    tp_libinput_context(tp),
++			    timer_name,
++			    tp_scroll_momentum_timeout,
++			    tp);
+ }
+ 
+ void
+@@ -2488,4 +2883,5 @@ tp_remove_gesture(struct tp_dispatch *tp)
+ 	libinput_timer_cancel(&tp->gesture.hold_timer);
+ 	libinput_timer_cancel(&tp->gesture.drag_3fg_timer);
+ 	libinput_timer_cancel(&tp->gesture.drag_3fg_or_swipe_timer);
++	libinput_timer_cancel(&tp->scroll.momentum.timer);
+ }
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index 330db6cf..e96de483 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -116,6 +116,45 @@ tp_filter_scroll(struct tp_dispatch *tp,
+ 				      FILTER_SCROLL_TYPE_FINGER);
+ }
+ 
++struct normalized_coords
++tp_filter_scroll_momentum(struct tp_dispatch *tp,
++			  const struct device_float_coords *raw_vel,
++			  double dt_ms,
++			  usec_t time)
++{
++	struct motion_filter *filter = tp->device->pointer.filter;
++	struct device_float_coords vel;
++	const struct normalized_coords zero = { 0.0, 0.0 };
++
++	if (device_float_is_zero(*raw_vel) || dt_ms <= 0.0)
++		return zero;
++
++	/* Convert raw velocity (device units/ms) to x-axis resolution. */
++	vel = tp_scale_to_xaxis(tp, *raw_vel);
++
++	/* For custom curves, evaluate the scroll profile directly at the
++	 * analytical velocity so synthetic momentum ticks neither inherit
++	 * stale pre-lift last_time gaps on tick #1 nor get smeared by the
++	 * live-finger velocity history buffer.
++	 */
++	if (filter_get_type(filter) == LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM) {
++		double speed_in = hypot(vel.x, vel.y);
++		double factor = custom_accel_profile_scroll(filter, tp, speed_in, time);
++
++		return (struct normalized_coords){
++			.x = vel.x * dt_ms * factor,
++			.y = vel.y * dt_ms * factor,
++		};
++	}
++
++	struct device_float_coords step_raw = {
++		.x = raw_vel->x * dt_ms,
++		.y = raw_vel->y * dt_ms,
++	};
++
++	return tp_filter_scroll(tp, &step_raw, time);
++}
++
+ static inline void
+ tp_calculate_motion_speed(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ {
+@@ -461,6 +500,8 @@ tp_end_sequence(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ static void
+ tp_stop_actions(struct tp_dispatch *tp, usec_t time)
+ {
++	tp_scroll_momentum_cancel(tp, time);
++	tp_scroll_momentum_clear_carry(tp);
+ 	tp_edge_scroll_stop_events(tp, time);
+ 	tp_circular_scroll_stop_events(tp, time);
+ 	tp_gesture_cancel(tp, time);
+@@ -1735,6 +1776,8 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 		if (t->state == TOUCH_BEGIN) {
+ 			have_new_touch = true;
+ 			restart_filter = true;
++			if (t->palm.state == PALM_NONE)
++				tp_scroll_momentum_cancel(tp, time);
+ 		}
+ 	}
+ 
+@@ -1754,8 +1797,11 @@ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ 	 * We unpin fingers when they move more then a certain threshold to
+ 	 * to allow drag and drop.
+ 	 */
+-	if ((tp->queued & TOUCHPAD_EVENT_BUTTON_PRESS) && tp->buttons.is_clickpad)
++	if ((tp->queued & TOUCHPAD_EVENT_BUTTON_PRESS) && tp->buttons.is_clickpad) {
++		tp_scroll_momentum_cancel(tp, time);
++		tp_scroll_momentum_clear_carry(tp);
+ 		tp_pin_fingers(tp);
++	}
+ 
+ 	tp_gesture_update_finger_state(tp, time);
+ }
+@@ -2008,6 +2054,7 @@ tp_interface_destroy(struct evdev_dispatch *dispatch)
+ 	libinput_timer_destroy(&tp->gesture.hold_timer);
+ 	libinput_timer_destroy(&tp->gesture.drag_3fg_timer);
+ 	libinput_timer_destroy(&tp->gesture.drag_3fg_or_swipe_timer);
++	libinput_timer_destroy(&tp->scroll.momentum.timer);
+ 	free(tp->touches);
+ 	free(tp);
+ }
+@@ -2037,6 +2084,8 @@ tp_clear_state(struct tp_dispatch *tp)
+ 	 * Then reset thumb state.
+ 	 *
+ 	 */
++	tp_gesture_cancel(tp, now);
++	tp_gesture_stop_twofinger_scroll(tp, now);
+ 	tp_release_all_buttons(tp, now);
+ 	tp_release_all_taps(tp, now);
+ 
+diff --git i/src/evdev-mt-touchpad.h w/src/evdev-mt-touchpad.h
+index 48375b7c..92b3de53 100644
+--- i/src/evdev-mt-touchpad.h
++++ w/src/evdev-mt-touchpad.h
+@@ -454,6 +454,24 @@ struct tp_dispatch {
+ 			int32_t dead_zone_radius_sq;   /* squared distance, device units
+ 							*/
+ 		} circular;
++
++		struct {
++			struct libinput_timer timer;
++			struct device_float_coords raw_vel; /* raw device units per ms */
++			struct device_float_coords carried_vel;
++			usec_t carried_time;
++			struct {
++				struct device_float_coords delta;
++				usec_t dt;
++				usec_t time;
++			} samples[8];
++			size_t sample_count;
++			size_t sample_idx;
++			usec_t last_scroll_time;
++			usec_t last_tick_time;
++			bool active;
++			bool pending_stop;
++		} momentum;
+ 	} scroll;
+ 
+ 	enum touchpad_event queued;
+@@ -664,6 +682,12 @@ tp_filter_scroll(struct tp_dispatch *tp,
+ 		 const struct device_float_coords *unaccelerated,
+ 		 usec_t time);
+ 
++struct normalized_coords
++tp_filter_scroll_momentum(struct tp_dispatch *tp,
++			  const struct device_float_coords *raw_vel,
++			  double dt_ms,
++			  usec_t time);
++
+ bool
+ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t);
+ 
+@@ -802,6 +826,12 @@ tp_gesture_post_events(struct tp_dispatch *tp, usec_t time, bool ignore_motion);
+ void
+ tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time);
+ 
++void
++tp_scroll_momentum_cancel(struct tp_dispatch *tp, usec_t time);
++
++void
++tp_scroll_momentum_clear_carry(struct tp_dispatch *tp);
++
+ void
+ tp_gesture_tap_timeout(struct tp_dispatch *tp, usec_t time);
+ 

@@ -1,0 +1,210 @@
+diff --git i/src/filter-custom.c w/src/filter-custom.c
+index 5e8b8a7c..c68ec318 100644
+--- i/src/filter-custom.c
++++ w/src/filter-custom.c
+@@ -22,6 +22,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <math.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -32,16 +33,39 @@
+ #define MOTION_TIMEOUT usec_from_millis(1000)
+ #define FIRST_MOTION_TIME_INTERVAL usec_from_millis(7) /* random but good enough interval for very first event */
+ 
++#define CUSTOM_MOTION_HISTORY 4
++#define CUSTOM_MOTION_WINDOW usec_from_millis(40)
++#define CUSTOM_SCROLL_HISTORY 9
++#define CUSTOM_SCROLL_WINDOW usec_from_millis(75)
++#define CUSTOM_VELOCITY_HISTORY_MAX 9
++#define CUSTOM_VELOCITY_REL_DIFF 0.35
++#define CUSTOM_VELOCITY_FLOOR_STEPS 2.5
++#define CUSTOM_VELOCITY_FLOOR_MAX 0.5 /* device units per ms */
++
++struct custom_accel_sample {
++	struct device_float_coords delta;
++	usec_t delta_time;
++};
++
+ struct custom_accel_function {
+ 	usec_t last_time;
+ 	usec_t last_delta_time;
++	struct custom_accel_sample history[CUSTOM_VELOCITY_HISTORY_MAX];
++	size_t history_limit;
++	usec_t history_window;
++	size_t history_count;
++	size_t history_idx;
+ 	double step;
+ 	size_t npoints;
+ 	double points[];
+ };
+ 
+ static struct custom_accel_function *
+-create_custom_accel_function(double step, const double *points, size_t npoints)
++create_custom_accel_function(double step,
++			     const double *points,
++			     size_t npoints,
++			     size_t history_limit,
++			     usec_t history_window)
+ {
+ 	if (npoints < LIBINPUT_ACCEL_NPOINTS_MIN ||
+ 	    npoints > LIBINPUT_ACCEL_NPOINTS_MAX)
+@@ -60,6 +84,8 @@ create_custom_accel_function(double step, const double *points, size_t npoints)
+ 		zalloc(sizeof(*cf) + npoints * sizeof(*points));
+ 	cf->last_time = usec_from_uint64_t(0);
+ 	cf->last_delta_time = FIRST_MOTION_TIME_INTERVAL;
++	cf->history_limit = min(history_limit, (size_t)CUSTOM_VELOCITY_HISTORY_MAX);
++	cf->history_window = history_window;
+ 	cf->step = step;
+ 	cf->npoints = npoints;
+ 	memcpy(cf->points, points, sizeof(*points) * npoints);
+@@ -125,14 +151,68 @@ custom_accel_function_calculate_speed(struct custom_accel_function *cf,
+ 				    ? usec_delta(time, cf->last_time)
+ 				    : cf->last_delta_time;
+ 	/* handle first event in a motion */
+-	if (usec_cmp(delta_time, MOTION_TIMEOUT) > 0)
++	if (usec_cmp(delta_time, MOTION_TIMEOUT) > 0) {
+ 		delta_time = FIRST_MOTION_TIME_INTERVAL;
++		cf->history_count = 0;
++		cf->history_idx = 0;
++	}
+ 
+-	/* speed is in device-units per ms */
+-	double speed = distance / us2ms_f(delta_time);
+ 	cf->last_time = time;
+ 	cf->last_delta_time = delta_time;
+ 
++	size_t limit = cf->history_limit > 0 ? cf->history_limit : 1;
++	size_t cur_idx = cf->history_idx;
++	cf->history[cur_idx].delta = *unaccelerated;
++	cf->history[cur_idx].delta_time = delta_time;
++	cf->history_idx = (cur_idx + 1) % limit;
++	if (cf->history_count < limit)
++		cf->history_count++;
++
++	/* speed is in device-units per ms */
++	double sum_x = unaccelerated->x;
++	double sum_y = unaccelerated->y;
++	usec_t total_dt = delta_time;
++	double cur_speed = distance / us2ms_f(total_dt);
++	double speed = cur_speed;
++
++	/* Smooth velocity across recent frames in the same direction within a
++	 * short window so single-frame quantization spikes do not bounce up
++	 * the convex low-speed curve, while still breaking immediately on
++	 * direction reversals or fast flicks.
++	 */
++	double max_diff = max(cur_speed * CUSTOM_VELOCITY_REL_DIFF,
++			      min(cf->step * CUSTOM_VELOCITY_FLOOR_STEPS,
++				  CUSTOM_VELOCITY_FLOOR_MAX));
++	if (usec_cmp(total_dt, cf->history_window) <= 0) {
++		for (size_t offset = 1; offset < cf->history_count; offset++) {
++			size_t idx = (cur_idx + limit - offset) % limit;
++			const struct custom_accel_sample *s = &cf->history[idx];
++
++			if (usec_cmp(usec_add(total_dt, s->delta_time),
++				     cf->history_window) > 0)
++				break;
++
++			/* Break on direction reversal (>90 deg turn). */
++			if (unaccelerated->x * s->delta.x +
++				    unaccelerated->y * s->delta.y <=
++			    0.0)
++				break;
++
++			double cand_x = sum_x + s->delta.x;
++			double cand_y = sum_y + s->delta.y;
++			usec_t cand_dt = usec_add(total_dt, s->delta_time);
++			double cand_speed = hypot(cand_x, cand_y) / us2ms_f(cand_dt);
++
++			if (fabs(cand_speed - cur_speed) > max_diff)
++				break;
++
++			sum_x = cand_x;
++			sum_y = cand_y;
++			total_dt = cand_dt;
++			speed = cand_speed;
++		}
++	}
++
+ 	return speed;
+ }
+ 
+@@ -143,6 +223,9 @@ custom_accel_function_profile(struct custom_accel_function *cf, double speed_in)
+ 	double step = cf->step;
+ 	double *points = cf->points;
+ 
++	if (speed_in <= 0.0)
++		return 0.0;
++
+ 	/* calculate the index of the first point used for interpolation */
+ 	size_t i = speed_in / step;
+ 
+@@ -270,6 +353,8 @@ custom_accel_function_restart(struct custom_accel_function *cf, usec_t time)
+ 		return;
+ 
+ 	cf->last_time = time;
++	cf->history_count = 0;
++	cf->history_idx = 0;
+ }
+ 
+ static void
+@@ -320,7 +405,9 @@ custom_accelerator_set_accel_config(struct motion_filter *filter,
+ 		fallback =
+ 			create_custom_accel_function(config->custom.fallback->step,
+ 						     config->custom.fallback->points,
+-						     config->custom.fallback->npoints);
++						     config->custom.fallback->npoints,
++						     CUSTOM_MOTION_HISTORY,
++						     CUSTOM_MOTION_WINDOW);
+ 		if (!fallback)
+ 			goto out;
+ 	}
+@@ -328,7 +415,9 @@ custom_accelerator_set_accel_config(struct motion_filter *filter,
+ 	if (config->custom.motion) {
+ 		motion = create_custom_accel_function(config->custom.motion->step,
+ 						      config->custom.motion->points,
+-						      config->custom.motion->npoints);
++						      config->custom.motion->npoints,
++						      CUSTOM_MOTION_HISTORY,
++						      CUSTOM_MOTION_WINDOW);
+ 		if (!motion)
+ 			goto out;
+ 	}
+@@ -336,7 +425,9 @@ custom_accelerator_set_accel_config(struct motion_filter *filter,
+ 	if (config->custom.scroll) {
+ 		scroll = create_custom_accel_function(config->custom.scroll->step,
+ 						      config->custom.scroll->points,
+-						      config->custom.scroll->npoints);
++						      config->custom.scroll->npoints,
++						      CUSTOM_SCROLL_HISTORY,
++						      CUSTOM_SCROLL_WINDOW);
+ 		if (!scroll)
+ 			goto out;
+ 	}
+@@ -451,7 +542,9 @@ create_custom_accelerator_filter(void)
+ 	/* initialize default acceleration, used as fallback */
+ 	f->funcs.fallback = create_custom_accel_function(default_step,
+ 							 default_points,
+-							 ARRAY_LENGTH(default_points));
++							 ARRAY_LENGTH(default_points),
++							 CUSTOM_MOTION_HISTORY,
++							 CUSTOM_MOTION_WINDOW);
+ 	/* Don't initialize other acceleration functions. Those will be
+ 	   initialized if the user sets their points, otherwise the fallback
+ 	   acceleration function is used */
+diff --git i/src/libinput-private.h w/src/libinput-private.h
+index 1f67687a..6016e4d0 100644
+--- i/src/libinput-private.h
++++ w/src/libinput-private.h
+@@ -338,7 +338,7 @@ struct libinput_device_config_send_events {
+  * an arbitrary limit of sample points
+  * it should be more than enough for everyone
+  */
+-#define LIBINPUT_ACCEL_NPOINTS_MAX 64
++#define LIBINPUT_ACCEL_NPOINTS_MAX 256
+ 
+ /**
+  * Custom acceleration function min point value

@@ -1,0 +1,109 @@
+diff --git i/src/evdev-mt-touchpad.c w/src/evdev-mt-touchpad.c
+index e96de483..0e8c7286 100644
+--- i/src/evdev-mt-touchpad.c
++++ w/src/evdev-mt-touchpad.c
+@@ -3093,6 +3093,10 @@ static enum libinput_config_status
+ tp_accel_config_set_profile(struct libinput_device *libinput_device,
+ 			    enum libinput_config_accel_profile profile);
+ 
++static enum libinput_config_status
++tp_accel_config_set_accel_config(struct libinput_device *libinput_device,
++				 struct libinput_config_accel *accel_config);
++
+ static bool
+ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
+ {
+@@ -3143,6 +3147,7 @@ tp_init_accel(struct tp_dispatch *tp, enum libinput_config_accel_profile which)
+ 	evdev_device_init_pointer_acceleration(tp->device, filter);
+ 
+ 	device->pointer.config.set_profile = tp_accel_config_set_profile;
++	device->pointer.config.set_accel_config = tp_accel_config_set_accel_config;
+ 
+ 	return true;
+ }
+@@ -3185,6 +3190,85 @@ tp_accel_config_set_profile(struct libinput_device *libinput_device,
+ 	return LIBINPUT_CONFIG_STATUS_SUCCESS;
+ }
+ 
++static void
++tp_apple_fill_default_scroll_curve(struct libinput_config_accel_custom_func *scroll,
++				   double dpi)
++{
++	/* Apple HIDScrollAccelCurves at scroll_speed = 0.3125 (interpolated
++	 * between 0.125 and 0.5 notches) with 120 Hz -> 67 Hz rate coeff.
++	 * Step scales with device DPI so the 256-point grid always spans
++	 * 0..390 mm/s (exact 0.15 u/ms at 98 u/mm on Apple Silicon MTP pads).
++	 */
++	const double lin = 0.925;
++	const double par = 0.75;
++	const double t1 = 6.3;
++	const double t2 = 12.0;
++	const double rate_coeff = 0.7714;
++	const double f1_t1 = lin * t1 + (par * t1) * (par * t1);
++	const double m0 = lin + 2.0 * t1 * par * par;
++	const double b0 = f1_t1 - m0 * t1;
++	const double y1 = m0 * t2 + b0;
++	const double m1 = 2.0 * y1 * m0;
++	const double b1 = y1 * y1 - m1 * t2;
++	const double units_per_mm = dpi / 25.4;
++
++	scroll->step = units_per_mm * (0.15 / 98.0);
++	scroll->npoints = LIBINPUT_ACCEL_NPOINTS_MAX;
++	scroll->points[0] = 0.0;
++
++	for (size_t i = 1; i < scroll->npoints; i++) {
++		double speed_in = i * scroll->step;
++		double v_in_s = speed_in * 1000.0 / dpi;
++		double x = rate_coeff * v_in_s;
++		double y;
++
++		if (x <= t1)
++			y = lin * x + (par * x) * (par * x);
++		else if (x <= t2)
++			y = m0 * x + b0;
++		else
++			y = sqrt(m1 * x + b1);
++
++		scroll->points[i] = (y / x) * 96.0 * v_in_s / 1000.0;
++	}
++}
++
++static enum libinput_config_status
++tp_accel_config_set_accel_config(struct libinput_device *libinput_device,
++				 struct libinput_config_accel *accel_config)
++{
++	struct evdev_device *dev = evdev_device(libinput_device);
++
++	assert(filter_get_type(dev->pointer.filter) == accel_config->profile);
++
++	/* Compositors such as GNOME/Mutter only configure MOTION points for
++	 * the CUSTOM profile, leaving SCROLL unset (which would otherwise fall
++	 * back to the raw 1:1 identity function). Supply Apple's parametric
++	 * scroll curve automatically on Apple touchpads unless the compositor
++	 * explicitly passed its own scroll points.
++	 */
++	if (accel_config->profile == LIBINPUT_CONFIG_ACCEL_PROFILE_CUSTOM &&
++	    accel_config->custom.scroll == NULL &&
++	    evdev_device_has_model_quirk(dev, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++	    dev->dpi > 0) {
++		struct libinput_config_accel_custom_func default_scroll;
++		struct libinput_config_accel effective = *accel_config;
++
++		tp_apple_fill_default_scroll_curve(&default_scroll, dev->dpi);
++		effective.custom.scroll = &default_scroll;
++
++		if (!filter_set_accel_config(dev->pointer.filter, &effective))
++			return LIBINPUT_CONFIG_STATUS_INVALID;
++
++		return LIBINPUT_CONFIG_STATUS_SUCCESS;
++	}
++
++	if (!filter_set_accel_config(dev->pointer.filter, accel_config))
++		return LIBINPUT_CONFIG_STATUS_INVALID;
++
++	return LIBINPUT_CONFIG_STATUS_SUCCESS;
++}
++
+ static uint32_t
+ tp_scroll_get_methods(struct tp_dispatch *tp)
+ {
